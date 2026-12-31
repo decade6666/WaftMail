@@ -1,14 +1,10 @@
-//! The text fields of the 撰写与签名 page: the sender name (`<input>`) and the signature
-//! (`<textarea rows={3}>`, plain text with line breaks). Typing goes through the platform
-//! input handler, so input methods (Pinyin, Japanese), dictation and press-and-hold accents
-//! work; editing keys are handled here as WebKit handles them in a text field on macOS.
-//! Written after `compose::input::TextInput`, with wrapped lines, Return and vertical moves
-//! for the multi-line field, and the selection copied on ⌘C (which the window binds to its
-//! own Copy, so the dialog asks the focused field, see `copy_selection`).
-//!
-//! The native rich-text editor (`crates/rich-text`) isn't used for the signature: it edits an
-//! HTML document at a fixed 14px with the reply body's line height, where this is a 12.5px
-//! plain-text box whose value is saved as typed.
+//! The text fields of the settings pages: the sender name (`<input>`) and other plain fields
+//! (the signature itself is the rich editor in `settings/signature.rs`). Typing goes through
+//! the platform input handler, so input methods (Pinyin, Japanese), dictation and
+//! press-and-hold accents work; editing keys are handled here as WebKit handles them in a
+//! text field on macOS. Written after `compose::input::TextInput`, with wrapped lines, Return
+//! and vertical moves for the multi-line field, and the selection copied on ⌘C (which the
+//! window binds to its own Copy, so the dialog asks the focused field, see `copy_selection`).
 
 use std::ops::Range;
 use std::time::Duration;

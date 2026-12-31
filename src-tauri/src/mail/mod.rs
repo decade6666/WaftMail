@@ -8,6 +8,7 @@ pub mod imap;
 pub(crate) mod mime;
 pub mod oauth;
 pub(crate) mod pop3;
+pub(crate) mod signature;
 pub mod smtp;
 pub mod sync;
 pub(crate) mod tls;

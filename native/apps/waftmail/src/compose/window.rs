@@ -36,13 +36,15 @@ use super::exact::{exact_gap, exact_text, exact_truncated};
 use super::checks::{address_domain, domain_completions, domain_lacks_suffix, incomplete_address, typed_domain, unsendable_address, with_pending_addresses};
 use super::input::{InputEvent, InputStyle, TextInput};
 use super::quote_view::{parse_quote, render_quote, QuoteColors, QuoteNode};
-use super::reply::{append_quoted_html, append_quoted_text, extract_compose_quoted_reply, quote_to_inline_editor_html, ui_text, QuotedReply};
+use super::reply::{extract_compose_quoted_reply, quote_to_inline_editor_html, ui_text, QuotedReply};
+use super::signature::{self, ComposeSignature};
 use super::toast::Toasts;
 use super::tooltip::{self, tip};
 use super::{compose_window_title, ComposeAccount, ComposeDraft, ComposeEnv};
 use crate::app::ThemeChoice;
 use crate::i18n::Lang;
 use crate::scrollbar::{gutter_px, scrollbar, Source};
+use crate::signature::{SignatureDocument, SignaturePreview};
 use crate::theme::{parse_hex, shadows, Shadow, Theme, DARK, LIGHT};
 use crate::widgets::{dialog_button, equal_buttons, icon, DialogButton};
 
@@ -128,6 +130,9 @@ pub struct ComposeWindow {
     quote: Option<QuotedReply>,
     quote_nodes: Vec<QuoteNode>,
     quote_expanded: bool,
+    /// 富签名：正文之后、引用之前的独立预览，不进入编辑器或 AI。
+    signature: ComposeSignature,
+    signature_preview: Option<Entity<SignaturePreview>>,
     attachments: Vec<ComposeAttachment>,
     ai_open: bool,
     /// The drawer's and AI 草稿's state (`ai`).
@@ -273,6 +278,9 @@ impl ComposeWindow {
         };
         let t: &Theme = if dark { &DARK } else { &LIGHT };
         let (editor_html, quote) = extract_compose_quoted_reply(&draft.html_body, draft.quoted_reply.as_ref());
+        // 内部签名标记绝不进入正文编辑器。
+        let editor_html = signature::strip_signature_markers(&editor_html);
+        let signature = std::mem::take(&mut draft.signature);
         let body_scroll = ScrollHandle::new();
         let placeholder = ui_text(lang, "输入正文，或输入 / 唤出命令…（支持 {0} 发送）", &[SEND_SHORTCUT]);
         let editor = cx.new(|cx| {
@@ -362,6 +370,8 @@ impl ComposeWindow {
             quote,
             quote_nodes,
             quote_expanded: false,
+            signature,
+            signature_preview: None,
             ai_open: false,
             ai: Default::default(),
             saving: false,
@@ -391,6 +401,7 @@ impl ComposeWindow {
             slash: None,
             _subscriptions: subscriptions,
         };
+        view.sync_signature_preview(cx);
         view.initial = Some(view.draft_fingerprint(cx));
         // With recipients filled in (a reply) the caret starts in the body; otherwise in To.
         if view.compose.to.is_empty() {
@@ -423,6 +434,10 @@ impl ComposeWindow {
         self.dark = dark;
         let t = self.theme();
         self.editor.update(cx, |e, cx| e.set_theme(Some(if dark { EditorTheme::dark() } else { EditorTheme::light() }), cx));
+        if let Some(preview) = &self.signature_preview {
+            let theme = Some(if dark { EditorTheme::dark() } else { EditorTheme::light() });
+            preview.update(cx, |p, cx| p.set_theme(theme, cx));
+        }
         let recipient = input_style(t, ADDRESS_TEXT, ADDRESS_LINE, FontWeight::NORMAL);
         for field in &self.fields {
             field.input.update(cx, |i, cx| {
@@ -485,19 +500,85 @@ impl ComposeWindow {
     fn request_fields(&self, cx: &App) -> ComposeRequest {
         let editor = self.editor.read(cx);
         let pending = |ix: usize| with_pending_addresses(&self.fields[ix].list, self.fields[ix].input.read(cx).text());
+        let (html_body, text_body) =
+            signature::request_body_with_quote(&self.signature, &self.compose.draft_id, &editor.html(), &editor.text(), self.quote.as_ref());
         ComposeRequest {
             account_id: self.account_id.clone(),
             to: pending(0),
             cc: pending(1),
             bcc: pending(2),
             subject: self.subject.read(cx).text().to_owned(),
-            html_body: append_quoted_html(&editor.html(), self.quote.as_ref()),
-            text_body: append_quoted_text(&editor.text(), self.quote.as_ref()),
+            html_body,
+            text_body,
             in_reply_to: self.compose.in_reply_to.clone(),
             references: self.compose.references.clone(),
             thread_id: self.compose.thread_id.clone(),
             draft_id: Some(self.compose.draft_id.clone()),
             attachments: Vec::new(),
+        }
+    }
+
+    // ------------------------------------------------------------------ rich signature
+
+    fn account_rich_document(&self, account_id: &str) -> Option<SignatureDocument> {
+        let html = self.account(account_id)?.rich_signature.as_deref()?;
+        SignatureDocument::from_html(html).ok().filter(|doc| !doc.html().is_empty())
+    }
+
+    /// 富签名账号（当前发件账号或草稿原账号）：AI 重写不向正文拼接纯文本签名，也不把
+    /// 正文末尾与纯文本签名相同的文字误剥；旧纯文本账号保持原规则。
+    fn uses_rich_signature(&self) -> bool {
+        self.account_rich_document(&self.account_id).is_some() || self.account_rich_document(&self.compose.account_id).is_some()
+    }
+
+    fn sync_signature_preview(&mut self, cx: &mut Context<Self>) {
+        let theme = Some(if self.dark { EditorTheme::dark() } else { EditorTheme::light() });
+        match self.signature.document.clone() {
+            Some(doc) => match &self.signature_preview {
+                Some(preview) => preview.update(cx, |p, cx| {
+                    p.set_document(doc, cx);
+                    p.set_theme(theme, cx);
+                }),
+                None => {
+                    self.signature_preview = Some(cx.new(|cx| {
+                        let mut preview = SignaturePreview::new(doc, cx);
+                        preview.set_theme(theme, cx);
+                        preview
+                    }));
+                }
+            },
+            None => self.signature_preview = None,
+        }
+        cx.notify();
+    }
+
+    /// 本封移除签名：不再自动加回；之后仍可用 `/` 恢复。
+    fn remove_signature(&mut self, cx: &mut Context<Self>) {
+        if self.signature.document.is_none() {
+            return;
+        }
+        self.signature.remove();
+        self.sync_signature_preview(cx);
+        self.changed(cx);
+    }
+
+    /// `/` 的签名：恢复或显示一份富签名；已经显示时不重复。
+    fn show_signature(&mut self, cx: &mut Context<Self>) {
+        let rich = self.account(&self.account_id).and_then(|a| a.rich_signature.clone());
+        if self.signature.show(rich.as_deref()) {
+            self.sync_signature_preview(cx);
+            self.changed(cx);
+        }
+    }
+
+    /// 切换发件账号：自动签名跟随新账号；已移除的保持移除。
+    fn follow_signature_account(&mut self, cx: &mut Context<Self>) {
+        if !self.signature.follows_account {
+            return;
+        }
+        let rich = self.account(&self.account_id).and_then(|a| a.rich_signature.clone());
+        if self.signature.follow_account(rich.as_deref()) {
+            self.sync_signature_preview(cx);
         }
     }
 
@@ -1165,6 +1246,7 @@ impl ComposeWindow {
         let Some(account) = self.env.accounts.get(at).filter(|a| !a.receive_only) else { return };
         self.account_id = account.id.clone();
         self.from_open = false;
+        self.follow_signature_account(cx);
         self.editor.update(cx, |e, cx| e.focus(window, cx));
         self.changed(cx);
     }
@@ -1357,6 +1439,39 @@ impl ComposeWindow {
         )
     }
 
+    fn render_signature(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let preview = self.signature_preview.as_ref()?;
+        let (wash, ink) = (t.wash, t.ink);
+        Some(
+            div()
+                .id("compose-signature")
+                .mt(px(12.))
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(t.border_subtle)
+                .child(
+                    div().flex().items_center().justify_end().child(
+                        div()
+                            .id("signature-remove")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(6.))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(t.ink_3)
+                            .hover(move |s| s.bg(wash).text_color(ink))
+                            .child(icon("trash2", 12., t.ink_3))
+                            .child(exact_text(window, self.lang().t("移除签名"), 12., FontWeight::NORMAL))
+                            .on_click(cx.listener(|view, _, _, cx| view.remove_signature(cx))),
+                    ),
+                )
+                .child(preview.clone()),
+        )
+    }
+
     fn render_quote(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let quote = self.quote.as_ref()?;
         let (wash, wash_strong, ink) = (t.wash, t.wash_strong, t.ink);
@@ -1493,6 +1608,7 @@ impl ComposeWindow {
                     .pb(px(if self.ai_draft_bar_shown() { 56. } else { 12. }))
                     .bg(t.paper)
                     .child(div().relative().child(editor).children(self.render_ai_draft_writing(self.theme())))
+                    .children(self.render_signature(t, window, cx))
                     .children(self.render_quote(t, window, cx)),
             )
             .children(scrollbar(t, Source::Div(&self.body_scroll), 0.))
@@ -1941,6 +2057,7 @@ mod from_picker_tests {
             provider: "customImap".into(),
             color: String::new(),
             signature: String::new(),
+            rich_signature: None,
             receive_only,
         }
     }

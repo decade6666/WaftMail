@@ -721,7 +721,6 @@ impl WaftApp {
         };
         let focused_border = |focused: bool| if focused { t.accent } else { t.border };
         let name_focused = editor.name.read(cx).is_focused(window);
-        let body_focused = editor.body.read(cx).is_focused(window);
         let fields = div()
             .px(px(16.))
             .py(px(14.))
@@ -747,18 +746,7 @@ impl WaftApp {
                     .flex()
                     .flex_col()
                     .child(label(lang.t("默认邮件签名")))
-                    .child(
-                        div()
-                            .relative()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(focused_border(body_focused))
-                            .bg(p.bg)
-                            .child(exact_box(0., 74.25 - 2.))
-                            .child(div().absolute().top(px(8.)).left(px(10.)).right(px(10.)).h(px(3. * 18.75)).when(!measuring, |d| d.child(editor.body.clone()))),
-                    )
-                    // The line the textarea sits on goes on below its bottom edge.
-                    .child(exact_box(0., TEXTAREA_TAIL)),
+                    .child(super::signature::render_signature_control(self, super::signature::Place::Compose, measuring, window, cx)),
             )
             .child(
                 div().flex().justify_end().child(
@@ -1151,15 +1139,24 @@ impl WaftApp {
         enum Stop {
             Field(gpui::Entity<super::field::Field>),
             Select(&'static str),
-            AiButton(gpui::FocusHandle),
+            Focus(gpui::FocusHandle),
         }
         let selects = DRAWN_SELECTS.with(|d| d.borrow().clone());
         let drawn = self.settings.select_bounds.borrow().clone();
         let mut stops: Vec<(Stop, Option<gpui::Bounds<gpui::Pixels>>)> =
             super::field::tab_order().into_iter().map(|f| { let b = f.read(cx).drawn_bounds(); (Stop::Field(f), b) }).collect();
         stops.extend(selects.into_iter().map(|id| (Stop::Select(id), drawn.get(id).copied())));
+        let signature_place = match self.settings.page {
+            Page::Compose => Some(super::signature::Place::Compose),
+            Page::Accounts => Some(super::signature::Place::Accounts),
+            _ => None,
+        };
+        if let Some(control) = signature_place.and_then(|place| self.signature_control(place)) {
+            let focus = gpui::Focusable::focus_handle(control.editor.read(cx), cx);
+            stops.push((Stop::Focus(focus), Some(control.scroll.bounds())));
+        }
         if let Some(page) = &self.settings.ai.page {
-            stops.extend(page.visible_buttons().iter().map(|b| (Stop::AiButton(b.focus.clone()), b.bounds.get())));
+            stops.extend(page.visible_buttons().iter().map(|b| (Stop::Focus(b.focus.clone()), b.bounds.get())));
         }
         let order = super::field::document_order(&stops.iter().map(|(_, b)| *b).collect::<Vec<_>>());
         let stops: Vec<(Stop, Option<gpui::Bounds<gpui::Pixels>>)> = {
@@ -1170,7 +1167,7 @@ impl WaftApp {
         let focused = stops.iter().position(|(stop, _)| match stop {
             Stop::Field(f) => f.read(cx).is_focused(window),
             Stop::Select(id) => select == Some(id),
-            Stop::AiButton(focus) => focus.is_focused(window),
+            Stop::Focus(focus) => focus.is_focused(window),
         });
         let Some((next, bounds)) = super::field::tab_target(stops.len(), focused, back).and_then(|ix| stops.into_iter().nth(ix)) else { return };
         match next {
@@ -1180,7 +1177,7 @@ impl WaftApp {
                 window.focus(&handle, cx);
                 field.update(cx, |f, cx| f.select_all(cx));
             }
-            Stop::AiButton(focus) => {
+            Stop::Focus(focus) => {
                 self.settings.tab_select = None;
                 window.focus(&focus, cx);
             }
@@ -1328,6 +1325,8 @@ impl WaftApp {
         if !self.settings.open {
             return None;
         }
+        // 主题与窗口大小变化后，签名编辑器的配色、最小高度与上限跟上。
+        self.sync_signature_controls(window, cx);
         // The fields drawn in this frame make the Tab order (`settings_tab`).
         super::field::begin_tab_order();
         DRAWN_SELECTS.with(|d| d.borrow_mut().clear());
@@ -1337,10 +1336,9 @@ impl WaftApp {
         // Theme changes reach the fields' colours.
         if let Some(editor) = &self.settings.signature {
             let style = field_style(t);
-            for f in [editor.name.clone(), editor.body.clone()] {
-                if f.read(cx).style != style {
-                    f.update(cx, |f, _| f.style = style);
-                }
+            let name = editor.name.clone();
+            if name.read(cx).style != style {
+                name.update(cx, |f, _| f.style = style);
             }
         }
         self.style_proxy_fields(cx);
@@ -1497,10 +1495,13 @@ impl WaftApp {
                     .on_action(cx.listener(|app, _: &super::super::Copy, window, cx| {
                         // ⌘C in a field copies its selection, not the mail's.
                         if let Some(editor) = &app.settings.signature {
-                            for f in [editor.name.clone(), editor.body.clone()] {
-                                if f.read(cx).is_focused(window) {
-                                    f.update(cx, |f, cx| f.copy_selection(cx));
-                                }
+                            let name = editor.name.clone();
+                            if name.read(cx).is_focused(window) {
+                                name.update(cx, |f, cx| f.copy_selection(cx));
+                            }
+                            let body = editor.body.editor.clone();
+                            if body.read(cx).is_focused(window) {
+                                body.update(cx, |body, cx| body.copy_selection(cx));
                             }
                         }
                         if let Some(page) = &app.settings.translation.page {
@@ -1528,8 +1529,6 @@ impl WaftApp {
 /// label about a pixel lower than that, which a 1.2px taller line matches (measured against
 /// the reference: 0.04% of the page differs).
 const LABEL_LINE: f32 = 24. + (16. - 11.5) * 0.711 + 1.2;
-/// Below the `<textarea>` (an inline block on its baseline) the line's descent goes on.
-const TEXTAREA_TAIL: f32 = 104.2 - 24. - 74.25;
 
 #[cfg(test)]
 mod tests {

@@ -114,20 +114,9 @@ impl WaftApp {
         if let Some(host) = cx.try_global::<ComposeHost>() {
             return host.env.clone();
         }
-        let core_accounts = self.mailbox.core.as_ref().and_then(|core| core.list_accounts().ok());
-        let accounts: Vec<ComposeAccount> = match core_accounts {
-            Some(list) => list
-                .into_iter()
-                .map(|a| ComposeAccount {
-                    provider: serde_json::to_value(&a.provider).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
-                    id: a.id,
-                    email: a.email,
-                    display_name: a.display_name,
-                    color: a.color,
-                    signature: a.signature,
-                    receive_only: a.server_config.receive_only,
-                })
-                .collect(),
+        let core_accounts = self.mailbox.core.as_ref().and_then(|core| ComposeAccount::for_new_window(core).ok());
+        let accounts = match core_accounts {
+            Some(list) => list,
             None => self
                 .mailbox
                 .accounts
@@ -138,7 +127,8 @@ impl WaftApp {
                     display_name: a.display_name.clone(),
                     provider: a.provider.clone(),
                     color: a.color.clone(),
-                    signature: String::new(),
+                    signature: self.settings.sample_profiles.get(&a.id).map(|p| p.signature.clone()).unwrap_or_default(),
+                    rich_signature: self.settings.sample_signature_html.get(&a.id).cloned(),
                     receive_only: self.mail.sample_servers.receive_only.contains(&a.id),
                 })
                 .collect(),
@@ -555,6 +545,23 @@ impl WaftApp {
                 let _ = handle.update(cx, |view, _, cx| view.follow_receive_only(&receiving, cx));
             }
         });
+    }
+
+    // A format-only save does not change the account list's identity or display name.
+    // Keep open windows on their snapshot and preserve the sample mailbox's draft store.
+    pub(super) fn signature_profile_saved(&self, cx: &mut App) {
+        if self.mailbox.core.is_some() {
+            Self::forget_compose_accounts(cx);
+        } else if cx.has_global::<ComposeHost>() {
+            let host = cx.global_mut::<ComposeHost>();
+            for account in &mut Rc::make_mut(&mut host.env).accounts {
+                if let Some(profile) = self.settings.sample_profiles.get(&account.id) {
+                    account.display_name.clone_from(&profile.display_name);
+                    account.signature.clone_from(&profile.signature);
+                    account.rich_signature = self.settings.sample_signature_html.get(&account.id).cloned();
+                }
+            }
+        }
     }
 
     /// New compose windows read the mailboxes again (one was added, removed or renamed).

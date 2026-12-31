@@ -25,6 +25,7 @@ mod pack;
 mod purify;
 mod quote_view;
 pub(crate) mod reply;
+pub(crate) mod signature;
 mod store;
 mod toast;
 pub(crate) mod tooltip;
@@ -101,6 +102,8 @@ pub struct ComposeDraft {
     pub draft_id: String,
     /// The request an AI-written reply came from (`aiReply`), so it can be written again.
     pub ai_reply: Option<waftmail_core::models::AiReplyRequest>,
+    /// 本封的富签名：正文之后、引用之前独立预览，不进入编辑器或 AI。
+    pub(crate) signature: signature::ComposeSignature,
 }
 
 /// `Partial<ComposeDraft>`, as `openCompose` takes it.
@@ -177,8 +180,32 @@ pub struct ComposeAccount {
     pub provider: String,
     pub color: String,
     pub signature: String,
+    /// 本机保存且已校验的富签名 HTML（`Core::signature_html`），没有则为 `None`。
+    pub rich_signature: Option<String>,
     /// 仅收信 (`serverConfig.receiveOnly`): the account has no outgoing server, so it can't send.
     pub receive_only: bool,
+}
+
+impl ComposeAccount {
+    pub(crate) fn for_new_window(core: &waftmail_core::Core) -> waftmail_core::Result<Vec<Self>> {
+        Ok(core.list_accounts()?.into_iter().map(|account| Self::from_core(core, account)).collect())
+    }
+
+    /// 从数据库的账号读取写信窗口需要的字段，连同该账号本机保存的富签名（若与当前
+    /// 纯文本签名匹配且有效）。
+    pub(crate) fn from_core(core: &waftmail_core::Core, a: waftmail_core::models::Account) -> Self {
+        let rich_signature = core.signature_html(&a.id, &a.signature).ok().flatten();
+        ComposeAccount {
+            provider: serde_json::to_value(&a.provider).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
+            id: a.id,
+            email: a.email,
+            display_name: a.display_name,
+            color: a.color,
+            signature: a.signature,
+            rich_signature,
+            receive_only: a.server_config.receive_only,
+        }
+    }
 }
 
 /// The account a new mail is written from when nothing names one: the mailbox shown, else the
@@ -202,14 +229,35 @@ pub fn open_compose_draft(partial: ComposePartial, accounts: &[ComposeAccount], 
         .filter(|id| !id.is_empty())
         .or_else(|| default_sender(accounts, active_account).map(str::to_owned))
         .unwrap_or_default();
-    let signature = accounts.iter().find(|a| a.id == default_account).map(|a| a.signature.as_str()).unwrap_or("");
-    let sig_html = reply::signature_html(signature);
+    let account = accounts.iter().find(|a| a.id == default_account);
+    let plain_signature = account.map(|a| a.signature.as_str()).unwrap_or("");
+    let rich_signature = account.and_then(|a| a.rich_signature.as_deref());
     let mode = partial.mode.unwrap_or(if partial.in_reply_to.is_some() { ComposeMode::Reply } else { ComposeMode::New });
-    let new_reply = mode.is_reply() && partial.draft_id.is_none();
-    let html_body = if new_reply {
-        partial.html_body.clone().unwrap_or_default() + &sig_html
-    } else {
-        partial.html_body.clone().unwrap_or(sig_html)
+    let restoring = partial.draft_id.is_some();
+    let new_reply = mode.is_reply() && !restoring;
+    let draft_id = partial.draft_id.unwrap_or_else(|| format!("draft:{}", uuid::Uuid::new_v4()));
+    let (html_body, rich) = match partial.html_body.clone() {
+        // A saved draft: only its own bound signature block, never an automatic one.
+        Some(saved) if restoring => signature::ComposeSignature::restore(&draft_id, &saved),
+        other => {
+            let inserts = new_reply || other.is_none();
+            let mut rich = signature::ComposeSignature::initial(rich_signature, inserts);
+            // An empty sender profile is not an explicit removal. A later selection of
+            // a signed sender should still show its signature, without touching body text.
+            if inserts && plain_signature.is_empty() && !restoring {
+                rich.follows_account = true;
+            }
+            // A rich signature is shown apart from the editor, never as plain text in it.
+            let sig_html = if rich.document.is_some() { String::new() } else { reply::signature_html(plain_signature) };
+            let html_body = if new_reply {
+                other.unwrap_or_default() + &sig_html
+            } else if let Some(html) = other {
+                html
+            } else {
+                sig_html
+            };
+            (html_body, rich)
+        }
     };
     ComposeDraft {
         attachments: partial.attachments.unwrap_or_default(),
@@ -225,8 +273,9 @@ pub fn open_compose_draft(partial: ComposePartial, accounts: &[ComposeAccount], 
         in_reply_to: partial.in_reply_to,
         references: partial.references,
         thread_id: partial.thread_id,
-        draft_id: partial.draft_id.unwrap_or_else(|| format!("draft:{}", uuid::Uuid::new_v4())),
+        draft_id,
         ai_reply: partial.ai_reply,
+        signature: rich,
     }
 }
 

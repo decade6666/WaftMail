@@ -543,12 +543,17 @@ impl ComposeWindow {
             Command::SaveTemplate => self.save_template(cx),
             Command::Attach => self.pick_files(window, cx),
             Command::Signature => {
-                let signature = self.account(&self.account_id).map(|a| a.signature.trim().to_owned()).unwrap_or_default();
-                if signature.is_empty() {
-                    self.toast(ToastKind::Info, lang.t("这个账号还没有设置签名"), cx);
+                if self.account_rich_document(&self.account_id).is_some() {
+                    // 富签名只在正文与引用之间显示一份；已显示时不重复。
+                    self.show_signature(cx);
                 } else {
-                    let html = format!("<p>{}</p>", escape_text(&signature).replace('\n', "<br>"));
-                    self.editor.update(cx, |editor, cx| editor.insert_html(&html, window, cx));
+                    let signature = self.account(&self.account_id).map(|a| a.signature.trim().to_owned()).unwrap_or_default();
+                    if signature.is_empty() {
+                        self.toast(ToastKind::Info, lang.t("这个账号还没有设置签名"), cx);
+                    } else {
+                        let html = format!("<p>{}</p>", escape_text(&signature).replace('\n', "<br>"));
+                        self.editor.update(cx, |editor, cx| editor.insert_html(&html, window, cx));
+                    }
                 }
             }
             Command::Cc | Command::Bcc => {

@@ -39,6 +39,24 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (account_id, uidl)
         ) WITHOUT ROWID;
 
+        -- The rich format of an account's signature, bound to the plain text it was saved with.
+        CREATE TABLE IF NOT EXISTS account_signature_html (
+            account_id TEXT PRIMARY KEY NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            plain TEXT NOT NULL,
+            html TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        -- A plain-text change from any path (desktop, iCloud, WebDAV) drops a format saved for
+        -- the old text; a CRLF/LF-only rewrite is not an actual text change.
+        CREATE TRIGGER IF NOT EXISTS invalidate_account_signature_html
+        AFTER UPDATE OF signature ON accounts
+        WHEN OLD.signature != NEW.signature
+        BEGIN
+            DELETE FROM account_signature_html
+            WHERE account_id = NEW.id
+              AND plain != replace(replace(NEW.signature, char(13,10), char(10)), char(13), char(10));
+        END;
+
         CREATE TABLE IF NOT EXISTS folders (
             id TEXT PRIMARY KEY NOT NULL,
             account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,

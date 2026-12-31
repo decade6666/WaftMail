@@ -77,14 +77,36 @@ pub(crate) fn build_mime(
         }
     }
 
+    let prepared = super::signature::prepare_outgoing(req.draft_id.as_deref(), &req.html_body)?;
+    let html_body = prepared
+        .as_ref()
+        .map_or(req.html_body.as_str(), |signature| signature.html.as_str());
     let alt_part = MultiPart::alternative()
         .singlepart(SinglePart::plain(req.text_body.clone()))
-        .singlepart(SinglePart::html(req.html_body.clone()));
+        .singlepart(SinglePart::html(html_body.to_owned()));
+
+    let body_part = match prepared.as_ref().filter(|signature| !signature.images.is_empty()) {
+        Some(signature) => {
+            let mut related = MultiPart::related().multipart(alt_part);
+            for image in &signature.images {
+                let ct = image
+                    .mime_type
+                    .parse()
+                    .map_err(|_| format!("签名图片类型无效: {}", image.mime_type))?;
+                related = related.singlepart(
+                    Attachment::new_inline_with_name(image.cid.clone(), image.filename.clone())
+                        .body(image.bytes.clone(), ct),
+                );
+            }
+            related
+        }
+        None => alt_part,
+    };
 
     let email_msg = if req.attachments.is_empty() {
-        builder.multipart(alt_part)
+        builder.multipart(body_part)
     } else {
-        let mut mixed = MultiPart::mixed().multipart(alt_part);
+        let mut mixed = MultiPart::mixed().multipart(body_part);
         for att in &req.attachments {
             let bytes = super::files::attachment_bytes(att)?;
             let ct = att

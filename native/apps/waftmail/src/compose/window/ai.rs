@@ -32,7 +32,6 @@ use waftmail_core::models::{AiConfig, AiPolishRequest, AiPolishResponse, AiReply
 
 use super::super::purify::{self, js_trim, Config, Dom};
 use super::super::quote_view::{parse_quote, render_selectable_quote, QuoteColors, QuoteNode};
-use super::super::reply::signature_html;
 use super::super::toast::ToastKind;
 use super::super::DraftStore;
 use super::ComposeWindow;
@@ -968,13 +967,7 @@ impl ComposeWindow {
     /// `bodyText`: the words of the reply, without the signature placed under it.
     fn ai_body_text(&self, cx: &App) -> String {
         let text = self.editor.read(cx).text();
-        let text = js_trim(&text);
-        let signature = self.ai_signature();
-        let signature = js_trim(&signature);
-        match text.strip_suffix(signature) {
-            Some(body) if !signature.is_empty() => js_trim(body).to_owned(),
-            _ => text.to_owned(),
-        }
+        super::super::signature::ai_previous_text(self.uses_rich_signature(), &text, &self.ai_signature())
     }
 
     /// `kept`: the versions so far, with the one on screen as it now reads.
@@ -1011,6 +1004,7 @@ impl ComposeWindow {
         let executor = cx.background_executor().clone();
         let sample = self.lang().t("（示例邮箱没有连接 AI 服务，这是演示草稿。）");
         let signature = self.ai_signature();
+        let rich_signature = self.uses_rich_signature();
         let job = id.clone();
         let (piece_id, done_id) = (id.clone(), id);
         ai_ui::stream_in(
@@ -1045,7 +1039,8 @@ impl ComposeWindow {
                 view.ai.redo_written.clear();
                 match result {
                     Ok(res) => {
-                        let html = format!("{}{}", res.html_body, signature_html(&signature));
+                        // 富签名留在独立预览里，不向正文拼接，也不因重写/换版本重复或丢失。
+                        let html = super::super::signature::ai_rewrite_html(rich_signature, &res.html_body, &signature);
                         view.editor.update(cx, |editor, cx| editor.set_html(&html, window, cx));
                         let mut next = list;
                         next.push(view.editor.read(cx).html());

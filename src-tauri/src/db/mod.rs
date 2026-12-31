@@ -9,6 +9,8 @@ pub mod triage;
 pub(crate) mod storage;
 mod search_snippet;
 mod agent;
+#[cfg(test)]
+mod signature_tests;
 
 use crate::credentials::{load_ai_api_key, load_translation_api_key, local_ai};
 use crate::models::{

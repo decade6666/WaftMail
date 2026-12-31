@@ -15,6 +15,7 @@ use waftmail_core::models::SyncReviewItem;
 use waftmail_core::{LocalStorageInfo, MailboxProfile};
 
 use super::field::{Field, FieldEvent, FieldStyle};
+use super::signature::{self, Place as SignaturePlace, SignatureControl};
 use super::values::format_bytes;
 use super::view::card;
 use super::WaftApp;
@@ -42,7 +43,7 @@ pub(crate) struct ProfileEditor {
     pub alias: Entity<Field>,
     pub group: Entity<Field>,
     pub name: Entity<Field>,
-    pub signature: Entity<Field>,
+    pub signature: SignatureControl,
     pub closing: bool,
     /// 邮箱分组's suggestions while they show.
     pub groups: Option<GroupList>,
@@ -311,7 +312,11 @@ impl WaftApp {
         let t = self.theme();
         let lang = self.lang;
         let style = super::view::field_style(t);
-        let small = FieldStyle { size: 12., line_height: 18., ..style };
+        let original_html = match &self.mailbox.core {
+            Some(core) => core.signature_html(&id, &original.signature).ok().flatten(),
+            None => self.settings.sample_signature_html.get(&id).cloned(),
+        };
+        let (document, original_html) = signature::load_signature_document(&original.signature, original_html);
         let make = |text: &str, placeholder: String, multiline: bool, style: FieldStyle, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut f = Field::new(placeholder, multiline, style, window, cx);
@@ -324,7 +329,16 @@ impl WaftApp {
         let alias = make(&original.alias, alias_placeholder, false, style, window, cx);
         let group = make(&original.group, lang.t("不分组"), false, style, window, cx);
         let name = make(&original.display_name, String::new(), false, style, window, cx);
-        let signature = make(&original.signature, lang.t("此致\nAlex Chen"), true, small, window, cx);
+        let signature = SignatureControl::new(
+            SignaturePlace::Accounts,
+            document,
+            original_html,
+            lang.t("此致\nAlex Chen"),
+            style,
+            t.dark,
+            window,
+            cx,
+        );
         // `maxLength`: 60 for the alias, 40 for the group.
         let limit = |field: &Entity<Field>, max: usize, cx: &mut Context<Self>| {
             cx.subscribe(field, move |_, field, _: &FieldEvent, cx| {
@@ -346,7 +360,6 @@ impl WaftApp {
                 _ => {}
             }),
             cx.subscribe(&name, |_, _, _: &FieldEvent, cx| cx.notify()),
-            cx.subscribe(&signature, |_, _, _: &FieldEvent, cx| cx.notify()),
         ];
         let page = &mut self.mail.accounts_page;
         page.editor = Some(ProfileEditor { account: id, original, alias, group, name, signature, closing: false, groups: None, _events: events });
@@ -516,8 +529,14 @@ impl WaftApp {
             editor.alias.read(cx).text().to_owned(),
             editor.group.read(cx).text().to_owned(),
             editor.name.read(cx).text().to_owned(),
-            editor.signature.read(cx).text().to_owned(),
+            editor.signature.editor.read(cx).text(),
         );
+        let (document, html) = {
+            let body = editor.signature.editor.read(cx);
+            (body.document().clone(), body.html())
+        };
+        let updated_html = editor.signature.updated_html(&document, html);
+        let original_html = editor.signature.ui.original_html.clone();
         let updated = MailboxProfile {
             display_name: if name == original.display_name {
                 original.display_name.clone()
@@ -537,6 +556,14 @@ impl WaftApp {
                 id.clone(),
                 waftmail_core::AccountProfile { display_name: updated.display_name.clone(), signature: updated.signature.clone() },
             );
+            match &updated_html {
+                Some(html) => {
+                    self.settings.sample_signature_html.insert(id.clone(), html.clone());
+                }
+                None => {
+                    self.settings.sample_signature_html.remove(&id);
+                }
+            }
             let organization = waftmail_core::models::AccountOrganization { alias: updated.alias.clone(), group: updated.group.clone() };
             if organization == Default::default() {
                 self.settings.values.account_organization.remove(&id);
@@ -553,7 +580,10 @@ impl WaftApp {
         // Saved through the app's own database writer, off the window's thread.
         self.mail.accounts_page.profile_saving = true;
         cx.notify();
-        let task = cx.background_spawn(crate::app::saves::guarded(async move { core.edit_mailbox_profile(&id, &original, &updated).map_err(|e| e.message().to_owned()) }));
+        let task = cx.background_spawn(crate::app::saves::guarded(async move {
+            core.edit_mailbox_profile_with_signature(&id, &original, &updated, original_html.as_deref(), updated_html.as_deref())
+                .map_err(|e| e.message().to_owned())
+        }));
         cx.spawn_in(window, async move |this, cx| {
             let saved = task.await;
             let _ = this.update_in(cx, |app, window, cx| app.profile_saved(saved, window, cx));
@@ -574,6 +604,7 @@ impl WaftApp {
                     }
                     self.refresh_mailbox(None, window, cx);
                 }
+                self.signature_profile_saved(cx);
                 self.load_account_details();
                 self.close_profile_editor(cx);
                 self.toast(ToastKind::Success, lang.t("已保存"), None, cx);
@@ -1052,7 +1083,14 @@ impl WaftApp {
             // text on that line's baseline; the textarea, inline-block too, leaves the line's
             // descent below it.
             .child(div().flex().flex_col().child(line_label(lang.t("发件人显示名称"))).child(boxed(&editor.name, 32., false, cx)))
-            .child(div().flex().flex_col().pb(px(6.)).child(line_label(lang.t("默认邮件签名"))).child(boxed(&editor.signature, 50., true, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .pb(px(6.))
+                    .child(line_label(lang.t("默认邮件签名")))
+                    .child(signature::render_signature_control(self, SignaturePlace::Accounts, measuring, window, cx)),
+            )
             .child(
                 div()
                     .flex()

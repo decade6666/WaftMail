@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{AsyncWindowContext, ClipboardItem, Context, Focusable, Keystroke, WeakEntity, Window};
+use gpui::{AsyncWindowContext, ClipboardItem, Context, Entity, Focusable, Keystroke, WeakEntity, Window};
 
 use super::values::{self, Change, Page};
 use super::WaftApp;
@@ -331,29 +331,75 @@ async fn field_clipboard_steps(this: &WeakEntity<WaftApp>, cx: &mut AsyncWindowC
     let (name, body, clipboard) = this.update_in(cx, |app, window, cx| {
         app.select_settings_page(Page::Compose, window, cx);
         let editor = app.settings.signature.as_ref().expect("seeded account has signature fields");
-        (editor.name.clone(), editor.body.clone(), cx.read_from_clipboard())
+        (editor.name.clone(), editor.body.editor.clone(), cx.read_from_clipboard())
     })?;
     let (select, copy, cut, paste) = if cfg!(target_os = "macos") {
         ("cmd-a", "cmd-c", "cmd-x", "cmd-v")
     } else {
         ("ctrl-a", "ctrl-c", "ctrl-x", "ctrl-v")
     };
+    // The sender name is a plain field; the signature is the real rich editor.
+    enum E2eField {
+        Name(Entity<super::field::Field>),
+        Signature(Entity<crate::signature::SignatureEditor>),
+    }
+    impl E2eField {
+        fn reset(&self, window: &mut Window, cx: &mut gpui::App) {
+            match self {
+                E2eField::Name(field) => field.update(cx, |f, cx| f.set_text("replace me", cx)),
+                E2eField::Signature(editor) => {
+                    let document = crate::signature::SignatureDocument::from_plain("replace me");
+                    editor.update(cx, |e, cx| e.set_document(document, window, cx));
+                }
+            }
+        }
+        fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+            match self {
+                E2eField::Name(field) => window.focus(&field.focus_handle(cx), cx),
+                E2eField::Signature(editor) => window.focus(&editor.focus_handle(cx), cx),
+            }
+        }
+        fn text(&self, cx: &gpui::App) -> String {
+            match self {
+                E2eField::Name(field) => field.read(cx).text().to_owned(),
+                E2eField::Signature(editor) => editor.read(cx).text(),
+            }
+        }
+        fn html(&self, cx: &gpui::App) -> Option<String> {
+            match self {
+                E2eField::Name(_) => None,
+                E2eField::Signature(editor) => Some(editor.read(cx).html()),
+            }
+        }
+    }
     let mut ok = true;
-    for (field, text, expected) in [
-        (name, "测试😀\r\n粘贴", "测试😀粘贴"),
-        (body, "测试😀\r\n粘贴", "测试😀\n粘贴"),
+    for (field, text, expected, pasted_html, cut_html, twice_html) in [
+        (E2eField::Name(name), "测试😀\r\n粘贴", "测试😀粘贴", None, None, None),
+        (
+            E2eField::Signature(body),
+            "测试😀\r\n粘贴",
+            "测试😀\n粘贴",
+            Some("<p>测试😀</p><p>粘贴</p>"),
+            Some("<p></p>"),
+            Some("<p>测试😀</p><p>粘贴测试😀</p><p>粘贴</p>"),
+        ),
     ] {
         cx.update(|window, cx| {
-            field.update(cx, |f, cx| f.set_text("replace me", cx));
-            window.focus(&field.focus_handle(cx), cx);
+            field.reset(window, cx);
+            field.focus(window, cx);
             cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
         })?;
         wait(cx, 150).await;
         press(select, cx)?;
         press(paste, cx)?;
         ok &= cx.update(|_, cx| {
-            say(field.read(cx).text() == expected, "field paste", format!("expected {expected:?}"))
+            say(field.text(cx) == expected, "field paste", format!("expected {expected:?}"))
         })?;
+        if let Some(html) = pasted_html {
+            ok &= cx.update(|_, cx| {
+                say(field.html(cx).as_deref() == Some(html), "field paste html", format!("expected {html:?}"))
+            })?;
+        }
         press(select, cx)?;
         press(copy, cx)?;
         ok &= cx.update(|_, cx| {
@@ -361,12 +407,22 @@ async fn field_clipboard_steps(this: &WeakEntity<WaftApp>, cx: &mut AsyncWindowC
             say(copied.as_deref() == Some(expected), "field copy", format!("copied {copied:?}"))
         })?;
         press(cut, cx)?;
-        ok &= cx.update(|_, cx| say(field.read(cx).text().is_empty(), "field cut", "selection removed".into()))?;
+        ok &= cx.update(|_, cx| say(field.text(cx).is_empty(), "field cut", "selection removed".into()))?;
+        if let Some(html) = cut_html {
+            ok &= cx.update(|_, cx| {
+                say(field.html(cx).as_deref() == Some(html), "field cut html", format!("expected {html:?}"))
+            })?;
+        }
         press(paste, cx)?;
         press(paste, cx)?;
         ok &= cx.update(|_, cx| {
-            say(field.read(cx).text() == expected.repeat(2), "field paste at caret", "inserted twice".into())
+            say(field.text(cx) == expected.repeat(2), "field paste at caret", "inserted twice".into())
         })?;
+        if let Some(html) = twice_html {
+            ok &= cx.update(|_, cx| {
+                say(field.html(cx).as_deref() == Some(html), "field paste html at caret", format!("expected {html:?}"))
+            })?;
+        }
     }
     cx.update(|_, cx| cx.write_to_clipboard(clipboard.unwrap_or_else(|| ClipboardItem::new_string(String::new()))))?;
     Ok(ok)

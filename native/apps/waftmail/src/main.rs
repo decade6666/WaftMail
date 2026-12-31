@@ -64,6 +64,8 @@ mod model;
 mod motion;
 mod move_targets;
 mod scrollbar;
+/// 签名文档：安全可编辑的富文本模型、HTML 导入导出与图片校验入口。
+mod signature;
 mod snooze;
 /// Spelling and substitutions in the text fields, as WebKit does them.
 mod spelling;

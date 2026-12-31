@@ -38,6 +38,7 @@ pub mod values;
 mod view;
 /// 服务器与网络 on 账号: a mailbox's sending turned on and off, and how it is reached.
 pub mod servers;
+pub mod signature;
 pub(crate) use view::{select_list_top, SELECT_ITEM, SELECT_PAD};
 /// WebDAV 同步 on 账号 (`WebDavSettings`, `WebDavCredentialSettings`).
 pub mod icloud;
@@ -129,7 +130,7 @@ pub struct SignatureEditor {
     pub email: String,
     pub original: AccountProfile,
     pub name: Entity<Field>,
-    pub body: Entity<Field>,
+    pub body: signature::SignatureControl,
     pub saving: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -158,6 +159,8 @@ pub struct SettingsState {
     pub signature: Option<SignatureEditor>,
     /// Profiles saved in this run without the mail database.
     pub sample_profiles: HashMap<String, AccountProfile>,
+    /// Signatures' rich formats saved in this run without the mail database.
+    pub sample_signature_html: HashMap<String, String>,
     pub select: Option<SelectPopup>,
     /// Explorer's menu row as on Windows, for a screenshot from a Mac.
     pub explorer_demo: Option<bool>,
@@ -272,6 +275,7 @@ impl SettingsState {
             signature_account: None,
             signature: None,
             sample_profiles: HashMap::new(),
+            sample_signature_html: HashMap::new(),
             select: None,
             explorer_demo: None,
             scroll: ScrollHandle::new(),
@@ -438,6 +442,11 @@ impl WaftApp {
             return;
         };
         let Some((email, profile)) = self.account_profile(&id) else { return };
+        let original_html = match &self.mailbox.core {
+            Some(core) => core.signature_html(&id, &profile.signature).ok().flatten(),
+            None => self.settings.sample_signature_html.get(&id).cloned(),
+        };
+        let (document, original_html) = signature::load_signature_document(&profile.signature, original_html);
         let t = self.theme();
         let lang = self.lang;
         let style = view::field_style(t);
@@ -447,16 +456,17 @@ impl WaftApp {
             f.set_text(&profile.display_name, cx);
             f
         });
-        let body = cx.new(|cx| {
-            let mut f = Field::new(lang.t("此致\nAlex Chen"), true, style, window, cx);
-            f.tab_stop = true;
-            f.set_text(&profile.signature, cx);
-            f
-        });
-        let subscriptions = vec![
-            cx.subscribe(&name, |_, _, _: &FieldEvent, cx| cx.notify()),
-            cx.subscribe(&body, |_, _, _: &FieldEvent, cx| cx.notify()),
-        ];
+        let body = signature::SignatureControl::new(
+            signature::Place::Compose,
+            document,
+            original_html,
+            lang.t("此致\nAlex Chen"),
+            style,
+            t.dark,
+            window,
+            cx,
+        );
+        let subscriptions = vec![cx.subscribe(&name, |_, _, _: &FieldEvent, cx| cx.notify())];
         self.settings.signature_account = Some(id.clone());
         self.settings.signature =
             Some(SignatureEditor { account: id, email, original: profile, name, body, saving: false, _subscriptions: subscriptions });
@@ -470,16 +480,32 @@ impl WaftApp {
             return;
         }
         let typed_name = editor.name.read(cx).text().to_owned();
+        let (signature_text, document, html) = {
+            let body = editor.body.editor.read(cx);
+            (body.text(), body.document().clone(), body.html())
+        };
+        let updated_html = editor.body.updated_html(&document, html);
+        let original_html = editor.body.ui.original_html.clone();
         let updated = AccountProfile {
             display_name: values::saved_display_name(&editor.original.display_name, &typed_name, &editor.email),
-            signature: editor.body.read(cx).text().to_owned(),
+            signature: signature_text,
         };
         let (id, original) = (editor.account.clone(), editor.original.clone());
         editor.saving = true;
         let result = match &self.mailbox.core {
-            Some(core) => core.edit_account_profile(&id, &original, &updated).map_err(|e| e.message().to_owned()),
+            Some(core) => core
+                .edit_account_profile_with_signature(&id, &original, &updated, original_html.as_deref(), updated_html.as_deref())
+                .map_err(|e| e.message().to_owned()),
             None => {
                 self.settings.sample_profiles.insert(id.clone(), updated.clone());
+                match &updated_html {
+                    Some(html) => {
+                        self.settings.sample_signature_html.insert(id.clone(), html.clone());
+                    }
+                    None => {
+                        self.settings.sample_signature_html.remove(&id);
+                    }
+                }
                 Ok(())
             }
         };
@@ -488,6 +514,7 @@ impl WaftApp {
                 if let Some(account) = self.mailbox.accounts.iter_mut().find(|a| a.id == id) {
                     account.display_name = updated.display_name.clone();
                 }
+                self.signature_profile_saved(cx);
                 // Read again, as the app does after `refreshAll`.
                 self.settings.signature = None;
                 self.load_signature(window, cx);
@@ -561,7 +588,7 @@ impl WaftApp {
                 // The signature's placeholder is in the interface language.
                 if let Some(editor) = &self.settings.signature {
                     let placeholder = self.lang.t("此致\nAlex Chen");
-                    editor.body.update(cx, |f, cx| f.set_placeholder(placeholder, cx));
+                    editor.body.editor.update(cx, |editor, cx| editor.set_placeholder(placeholder, cx));
                 }
             }
             Change::Theme(value) => {
@@ -851,7 +878,8 @@ impl WaftApp {
         self.select_settings_page(Page::Compose, window, cx);
         self.choose_setting("send-delay", "10".into(), window, cx);
         if let Some(editor) = &self.settings.signature {
-            editor.body.update(cx, |f, cx| f.set_text("此致\nAlex · e2e", cx));
+            let document = crate::signature::SignatureDocument::from_plain("此致\nAlex · e2e");
+            editor.body.editor.update(cx, |editor, cx| editor.set_document(document, window, cx));
         }
         self.save_signature(window, cx);
         self.select_settings_page(Page::Shortcuts, window, cx);

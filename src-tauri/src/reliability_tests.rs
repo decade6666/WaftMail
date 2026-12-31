@@ -6165,3 +6165,317 @@ fn gmail_and_outlook_syncs_keep_read_and_star_changes_that_still_wait_to_be_sent
         assert_eq!(state(&first), (false, false), "{provider:?}");
     }
 }
+
+// Rich signatures: synthetic tiny PNG and JPEG embedded as data URIs in a draft-bound block.
+const SIGNATURE_PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+fn signature_jpeg_bytes() -> Vec<u8> {
+    vec![
+        0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x03, 0x03, 0x01, 0x22,
+        0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9,
+    ]
+}
+
+fn signature_fragment(jpeg_base64: &str) -> String {
+    format!(
+        "<table><tr><td><strong>甲</strong></td><td><span style=\"font-size:12pt;color:#1259aa\">乙</span>\
+         <img src=\"data:image/png;base64,{SIGNATURE_PNG_BASE64}\" alt=\"logo\">\
+         <img src=\"data:image/jpeg;base64,{jpeg_base64}\" alt=\"mark\"></td></tr></table>"
+    )
+}
+
+fn signature_cids(html: &str) -> Vec<String> {
+    let mut cids = Vec::new();
+    let mut rest = html;
+    while let Some(index) = rest.find("src=\"cid:") {
+        rest = &rest[index + "src=\"cid:".len()..];
+        let end = rest.find('"').unwrap();
+        cids.push(rest[..end].to_owned());
+        rest = &rest[end..];
+    }
+    cids
+}
+
+fn signature_request(draft_id: Option<&str>, jpeg_base64: &str) -> ComposeRequest {
+    let mut q = req("test");
+    q.draft_id = draft_id.map(str::to_owned);
+    let wrapped = match draft_id {
+        Some(id) => crate::mail::signature::wrap(id, &signature_fragment(jpeg_base64)),
+        None => signature_fragment(jpeg_base64),
+    };
+    q.html_body = format!("<p>Hello</p>{wrapped}<blockquote>quoted</blockquote>");
+    q.text_body = "Hello\nBest,\nAlex".into();
+    q
+}
+
+#[test]
+fn signature_block_sends_related_cid_images_in_mime() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use mail_parser::{MessageParser, MimeHeaders};
+
+    let jpeg = signature_jpeg_bytes();
+    let jpeg_base64 = BASE64.encode(&jpeg);
+    let png = BASE64.decode(SIGNATURE_PNG_BASE64).unwrap();
+    let q = signature_request(Some("draft:sig-mime"), &jpeg_base64);
+    let message = smtp::build_rfc5322_message("Sender", "sender@example.test", &q).unwrap();
+    let raw = message.formatted();
+    let raw_text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(!raw_text.contains("waftmail-signature"), "internal markers are removed");
+    assert!(raw_text.contains("multipart/related"), "inline images travel in multipart/related");
+    assert!(raw_text.contains("Content-Disposition: inline"));
+
+    let parsed = MessageParser::default().parse(&raw).unwrap();
+    let html = parsed.body_html(0).expect("html body").into_owned();
+    let text = parsed.body_text(0).expect("text body").into_owned();
+    assert!(html.contains("<p>Hello</p>"));
+    assert!(html.contains("<blockquote>quoted</blockquote>"));
+    assert!(html.contains("<strong>甲</strong>") && html.contains("font-size:12pt"));
+    assert!(!html.contains("data:image"), "embedded images are replaced by cid references");
+    assert!(!html.contains("waftmail-signature"));
+    assert_eq!(text.replace("\r\n", "\n"), q.text_body, "plain text is sent unchanged");
+
+    let cids = signature_cids(&html);
+    assert_eq!(cids.len(), 2, "{html}");
+    assert_ne!(cids[0], cids[1]);
+    let attachments: Vec<_> = parsed.attachments().collect();
+    assert_eq!(attachments.len(), 3, "two inline images and the ordinary attachment");
+    let mut inline = Vec::new();
+    let mut ordinary = Vec::new();
+    for part in attachments {
+        if part.content_id().is_some() {
+            inline.push(part);
+        } else {
+            ordinary.push(part);
+        }
+    }
+    assert_eq!(inline.len(), 2);
+    assert_eq!(ordinary.len(), 1);
+    assert_eq!(ordinary[0].attachment_name(), Some("notes.txt"));
+    assert_eq!(ordinary[0].contents(), b"hello");
+    let mut inline_ids: Vec<_> = inline.iter().map(|part| part.content_id().unwrap().to_owned()).collect();
+    inline_ids.sort();
+    let mut expected_ids = cids.clone();
+    expected_ids.sort();
+    assert_eq!(inline_ids, expected_ids, "Content-ID headers match the HTML cid references");
+    let mut types: Vec<_> = inline
+        .iter()
+        .map(|part| {
+            let ct = part.content_type().unwrap();
+            (
+                format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or("")),
+                part.contents().to_vec(),
+            )
+        })
+        .collect();
+    types.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        types,
+        vec![("image/jpeg".to_string(), jpeg.clone()), ("image/png".to_string(), png.clone())]
+    );
+    for part in &inline {
+        assert_eq!(part.content_disposition().unwrap().ctype(), "inline");
+    }
+
+    // Each message gets its own random content ids.
+    let again = smtp::build_rfc5322_message("Sender", "sender@example.test", &q).unwrap();
+    let again_bytes = again.formatted();
+    let again = MessageParser::default().parse(&again_bytes).unwrap();
+    let again_cids = signature_cids(&again.body_html(0).unwrap());
+    assert_eq!(again_cids.len(), 2);
+    assert!(again_cids.iter().all(|cid| !cids.contains(cid)), "{again_cids:?} vs {cids:?}");
+
+    // A draft id that does not match the marker leaves the body and attachments untouched.
+    let mut mismatched = signature_request(Some("draft:other"), &jpeg_base64);
+    mismatched.draft_id = Some("draft:sig-mime".into());
+    let message = smtp::build_rfc5322_message("Sender", "sender@example.test", &mismatched).unwrap();
+    let mismatched_bytes = message.formatted();
+    let parsed = MessageParser::default().parse(&mismatched_bytes).unwrap();
+    let html = parsed.body_html(0).unwrap();
+    assert!(html.contains("waftmail-signature"), "other draft content is never rewritten");
+    assert!(html.contains("data:image/png;base64,"));
+    assert_eq!(parsed.attachments().count(), 1, "only the ordinary attachment");
+    assert_eq!(parsed.body_text(0).unwrap().replace("\r\n", "\n"), mismatched.text_body);
+
+    // No draft id: nothing is rewritten either.
+    let without_id = signature_request(None, &jpeg_base64);
+    let message = smtp::build_rfc5322_message("Sender", "sender@example.test", &without_id).unwrap();
+    let without_id_bytes = message.formatted();
+    let parsed = MessageParser::default().parse(&without_id_bytes).unwrap();
+    assert_eq!(parsed.attachments().count(), 1);
+
+    // A matching block with no images only loses its markers.
+    let mut text_only = req("test");
+    text_only.draft_id = Some("draft:sig-text".into());
+    text_only.html_body = format!(
+        "<p>Hi</p>{}<blockquote>q</blockquote>",
+        crate::mail::signature::wrap("draft:sig-text", "<p><em>Sign</em></p>")
+    );
+    let message = smtp::build_rfc5322_message("Sender", "sender@example.test", &text_only).unwrap();
+    let raw = String::from_utf8_lossy(&message.formatted()).into_owned();
+    assert!(!raw.contains("waftmail-signature"));
+    assert!(!raw.contains("multipart/related"));
+    let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+    assert!(parsed.body_html(0).unwrap().contains("<p><em>Sign</em></p>"));
+    assert_eq!(parsed.attachments().count(), 1);
+
+    // Graph's reply path builds the same related MIME with Bcc kept.
+    let reply = smtp::build_mime("Sender", "sender@example.test", &q, true).unwrap();
+    let reply_raw = String::from_utf8_lossy(&reply.formatted()).into_owned();
+    assert!(reply_raw.contains(&format!("Bcc: {}", q.bcc[0])));
+    assert!(reply_raw.contains("multipart/related"));
+    let parsed = MessageParser::default().parse(reply_raw.as_bytes()).unwrap();
+    let html = parsed.body_html(0).unwrap();
+    let reply_cids = signature_cids(&html);
+    assert_eq!(reply_cids.len(), 2);
+    let inline_ids: Vec<_> = parsed
+        .attachments()
+        .filter_map(|part| part.content_id().map(str::to_owned))
+        .collect();
+    let mut expected = reply_cids.clone();
+    expected.sort();
+    let mut actual = inline_ids.clone();
+    actual.sort();
+    assert_eq!(actual, expected);
+    assert_eq!(parsed.attachments().count(), 3);
+}
+
+#[test]
+fn signature_block_sends_graph_inline_attachments_and_rejects_invalid_payloads() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use mail_parser::MimeHeaders;
+
+    let jpeg = signature_jpeg_bytes();
+    let jpeg_base64 = BASE64.encode(&jpeg);
+    let png = BASE64.decode(SIGNATURE_PNG_BASE64).unwrap();
+    let q = signature_request(Some("draft:sig-graph"), &jpeg_base64);
+    let payload = graph::graph_send_payload_checked(&q).unwrap();
+    let html = payload["message"]["body"]["content"].as_str().unwrap();
+    assert!(html.contains("<p>Hello</p>") && html.contains("<blockquote>quoted</blockquote>"));
+    assert!(html.contains("<strong>甲</strong>"));
+    assert!(!html.contains("data:image"));
+    assert!(!html.contains("waftmail-signature"));
+    let cids = signature_cids(html);
+    assert_eq!(cids.len(), 2);
+
+    let attachments = payload["message"]["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 3, "ordinary attachment plus two inline images");
+    let inline: Vec<_> = attachments
+        .iter()
+        .filter(|a| a["isInline"].as_bool() == Some(true))
+        .collect();
+    assert_eq!(inline.len(), 2);
+    let mut inline_ids: Vec<_> = inline
+        .iter()
+        .map(|a| a["contentId"].as_str().unwrap().to_owned())
+        .collect();
+    inline_ids.sort();
+    let mut expected_ids = cids.clone();
+    expected_ids.sort();
+    assert_eq!(inline_ids, expected_ids, "Graph contentId matches the HTML cid references");
+    let mut inline_bodies: Vec<_> = inline
+        .iter()
+        .map(|a| {
+            assert_eq!(a["@odata.type"], "#microsoft.graph.fileAttachment");
+            let bytes = BASE64.decode(a["contentBytes"].as_str().unwrap()).unwrap();
+            (a["contentType"].as_str().unwrap().to_owned(), bytes)
+        })
+        .collect();
+    inline_bodies.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        inline_bodies,
+        vec![("image/jpeg".to_string(), jpeg.clone()), ("image/png".to_string(), png.clone())]
+    );
+    let ordinary = attachments
+        .iter()
+        .find(|a| a["isInline"].as_bool() != Some(true))
+        .unwrap();
+    assert_eq!(ordinary["name"], "notes.txt");
+    assert_eq!(ordinary["contentBytes"], "aGVsbG8=");
+
+    // The legacy helper also transforms a valid block (with its own fresh content ids).
+    let legacy = graph::graph_send_payload(&q);
+    let legacy_html = legacy["message"]["body"]["content"].as_str().unwrap();
+    assert!(!legacy_html.contains("data:image") && !legacy_html.contains("waftmail-signature"));
+    let legacy_cids = signature_cids(legacy_html);
+    assert_eq!(legacy_cids.len(), 2);
+    let legacy_ids: Vec<_> = legacy["message"]["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["contentId"].as_str().map(str::to_owned))
+        .collect();
+    let mut legacy_ids_sorted = legacy_ids.clone();
+    legacy_ids_sorted.sort();
+    let mut legacy_cids_sorted = legacy_cids.clone();
+    legacy_cids_sorted.sort();
+    assert_eq!(legacy_ids_sorted, legacy_cids_sorted);
+    assert_eq!(legacy["message"]["attachments"].as_array().unwrap().len(), 3);
+
+    // Fresh random content ids on every payload.
+    let again = graph::graph_send_payload_checked(&q).unwrap();
+    let again_cids = signature_cids(again["message"]["body"]["content"].as_str().unwrap());
+    assert_eq!(again_cids.len(), 2);
+    assert!(again_cids.iter().all(|cid| !cids.contains(cid)));
+
+    // Mismatched draft id: the body and attachments are left as they are.
+    let mut mismatched = signature_request(Some("draft:other"), &jpeg_base64);
+    mismatched.draft_id = Some("draft:sig-graph".into());
+    let payload = graph::graph_send_payload_checked(&mismatched).unwrap();
+    let html = payload["message"]["body"]["content"].as_str().unwrap();
+    assert!(html.contains("waftmail-signature"));
+    assert_eq!(payload["message"]["attachments"].as_array().unwrap().len(), 1);
+
+    // Outlook's send size check includes the signature block and its embedded images.
+    assert!(graph::validate_send_attachments(&q).is_ok());
+    let mut invalid = q.clone();
+    invalid.html_body = format!(
+        "<p>x</p>{}",
+        crate::mail::signature::wrap("draft:sig-graph", "<script>alert(1)</script>")
+    );
+    assert!(smtp::build_rfc5322_message("Sender", "sender@example.test", &invalid).is_err());
+    assert!(graph::graph_send_payload_checked(&invalid).is_err());
+    assert!(graph::validate_send_attachments(&invalid).is_err());
+    let legacy = graph::graph_send_payload(&invalid);
+    assert!(legacy["message"]["body"]["content"].as_str().unwrap().contains("<script>"));
+
+    let mut malformed = q.clone();
+    let wrapped = crate::mail::signature::wrap("draft:sig-graph", "<p>Sign</p>");
+    let open_only = &wrapped[..wrapped.find("</p>").unwrap() + 4];
+    malformed.html_body = format!("<p>x</p>{open_only}");
+    assert!(smtp::build_rfc5322_message("Sender", "sender@example.test", &malformed).is_err());
+    assert!(graph::graph_send_payload_checked(&malformed).is_err());
+
+    // An image over 1 MiB is refused at the send boundary too.
+    let mut big = vec![0u8; 1024 * 1024 + 1];
+    big[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    big[8..12].copy_from_slice(&13u32.to_be_bytes());
+    big[12..16].copy_from_slice(b"IHDR");
+    big[16..20].copy_from_slice(&1u32.to_be_bytes());
+    big[20..24].copy_from_slice(&1u32.to_be_bytes());
+    let big_html = format!("<p><img src=\"data:image/png;base64,{}\"></p>", BASE64.encode(&big));
+    let mut oversized = q.clone();
+    oversized.html_body = format!(
+        "<p>x</p>{}",
+        crate::mail::signature::wrap("draft:sig-graph", &big_html)
+    );
+    assert!(graph::validate_send_attachments(&oversized).is_err());
+    assert!(smtp::build_rfc5322_message("Sender", "sender@example.test", &oversized).is_err());
+    assert!(graph::graph_send_payload_checked(&oversized).is_err());
+
+    // The reply MIME path and the JSON path carry the same image set.
+    let reply = smtp::build_mime("Sender", "sender@example.test", &q, true).unwrap();
+    let reply_bytes = reply.formatted();
+    let parsed = mail_parser::MessageParser::default().parse(&reply_bytes).unwrap();
+    let reply_cids = signature_cids(parsed.body_html(0).unwrap().as_ref());
+    let reply_ids: Vec<_> = parsed
+        .attachments()
+        .filter_map(|part| part.content_id().map(str::to_owned))
+        .collect();
+    let mut reply_sorted = reply_ids.clone();
+    reply_sorted.sort();
+    let mut reply_expected = reply_cids.clone();
+    reply_expected.sort();
+    assert_eq!(reply_sorted, reply_expected);
+    assert_eq!(reply_ids.len(), 2);
+}

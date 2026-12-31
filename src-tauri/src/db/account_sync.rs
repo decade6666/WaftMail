@@ -66,6 +66,51 @@ impl Database {
         original: AccountProfileFields,
         updated: AccountProfileFields,
     ) -> Result<(), String> {
+        self.edit_account_profile_inner(id, original, updated, None, None, false)
+    }
+
+    /// Edits the profile with the rich signature format edited alongside the plain text. The
+    /// plain text and format are compared together, so a change made elsewhere in either is
+    /// never overwritten; a changed text without a new format drops the old format.
+    pub(crate) fn edit_account_profile_with_signature(
+        &self,
+        id: &str,
+        original: AccountProfileFields,
+        updated: AccountProfileFields,
+        original_html: Option<&str>,
+        updated_html: Option<&str>,
+    ) -> Result<(), String> {
+        self.edit_account_profile_inner(id, original, updated, original_html, updated_html, true)
+    }
+
+    /// The stored signature format for `account_id`, only when it is valid and was saved for
+    /// this plain text (line endings normalized). Never writes.
+    pub(crate) fn signature_html(&self, account_id: &str, plain: &str) -> Result<Option<String>, String> {
+        let conn = self.quick.lock().map_err(|e| e.to_string())?;
+        let stored: Option<(String, String)> = conn
+            .query_row(
+                "SELECT plain, html FROM account_signature_html WHERE account_id = ?1",
+                [account_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(stored.and_then(|(snapshot, html)| {
+            (snapshot == crate::mail::signature::normalize_text(plain)
+                && crate::mail::signature::validate_html(&html).is_ok())
+            .then_some(html)
+        }))
+    }
+
+    fn edit_account_profile_inner(
+        &self,
+        id: &str,
+        original: AccountProfileFields,
+        updated: AccountProfileFields,
+        original_html: Option<&str>,
+        updated_html: Option<&str>,
+        with_signature: bool,
+    ) -> Result<(), String> {
         fn merge(current: String, original: String, updated: String) -> Result<String, String> {
             if original == updated || current == updated {
                 return Ok(current);
@@ -74,6 +119,14 @@ impl Database {
                 return Ok(updated);
             }
             Err("邮箱资料已更新，请重新打开编辑".into())
+        }
+        let normalize_html = |value: Option<&str>| value.filter(|html| !html.is_empty()).map(str::to_owned);
+        let original_html = normalize_html(original_html);
+        let updated_html = normalize_html(updated_html);
+        if with_signature {
+            if let Some(html) = &updated_html {
+                crate::mail::signature::validate_html(html)?;
+            }
         }
 
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -87,6 +140,14 @@ impl Database {
             .optional()
             .map_err(|e| e.to_string())?
             .ok_or("账号不存在")?;
+        let current_html: Option<String> = tx
+            .query_row(
+                "SELECT html FROM account_signature_html WHERE account_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
         let mut settings = Self::get_settings_in(&tx)?;
         let organization = settings
             .account_organization
@@ -106,13 +167,69 @@ impl Database {
             )?,
         };
         let name = merge(name, original.display_name, updated.display_name)?;
-        let signature = merge(signature, original.signature, updated.signature)?;
+
+        let current_plain = crate::mail::signature::normalize_text(&signature);
+        let (new_plain, new_html) = if with_signature {
+            let original_pair = (
+                crate::mail::signature::normalize_text(&original.signature),
+                original_html.clone(),
+            );
+            let current_pair = (current_plain.clone(), current_html.clone());
+            let updated_pair = (
+                crate::mail::signature::normalize_text(&updated.signature),
+                updated_html.clone(),
+            );
+            let (plain, html) = if updated_pair == original_pair || updated_pair == current_pair {
+                current_pair
+            } else if current_pair == original_pair {
+                updated_pair
+            } else {
+                return Err("邮箱资料已更新，请重新打开编辑".into());
+            };
+            // New writes use LF; unchanged legacy bytes stay as they were.
+            let plain_bytes = if plain == current_plain { signature.clone() } else { plain };
+            (plain_bytes, html)
+        } else {
+            let original_plain = crate::mail::signature::normalize_text(&original.signature);
+            let updated_plain = crate::mail::signature::normalize_text(&updated.signature);
+            let plain = if updated_plain == original_plain || updated_plain == current_plain {
+                current_plain.clone()
+            } else if current_plain == original_plain {
+                updated_plain
+            } else {
+                return Err("邮箱资料已更新，请重新打开编辑".into());
+            };
+            let text_changed = plain != current_plain;
+            let plain_bytes = if text_changed { plain } else { signature.clone() };
+            let html = if text_changed { None } else { current_html.clone() };
+            (plain_bytes, html)
+        };
+        let final_plain = crate::mail::signature::normalize_text(&new_plain);
+        let text_changed = final_plain != current_plain;
         tx.execute(
             "UPDATE accounts SET display_name = ?2, signature = ?3 WHERE id = ?1
              AND (display_name IS NOT ?2 OR signature IS NOT ?3)",
-            params![id, name, signature],
+            params![id, name, new_plain],
         )
         .map_err(|e| e.to_string())?;
+        if text_changed || new_html != current_html {
+            match &new_html {
+                Some(html) => {
+                    tx.execute(
+                        "INSERT INTO account_signature_html(account_id, plain, html, updated_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(account_id) DO UPDATE SET plain = excluded.plain,
+                             html = excluded.html, updated_at = excluded.updated_at",
+                        params![id, final_plain, html, chrono::Utc::now().timestamp_millis()],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                None => {
+                    tx.execute("DELETE FROM account_signature_html WHERE account_id = ?1", [id])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
         if settings
             .account_organization
             .get(id)

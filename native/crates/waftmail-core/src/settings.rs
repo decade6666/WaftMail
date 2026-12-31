@@ -23,6 +23,28 @@ pub struct AccountProfile {
     pub signature: String,
 }
 
+impl AccountProfile {
+    /// Wraps a canonical signature HTML fragment in the versioned marker block bound to
+    /// `draft_id`.
+    pub fn wrap_signature(draft_id: &str, html: &str) -> String {
+        crate::mail::signature::wrap(draft_id, html)
+    }
+
+    /// The unique signature block bound to `draft_id` in `body`, as `(prefix, payload, suffix)`.
+    pub fn split_signature<'a>(
+        draft_id: &str,
+        body: &'a str,
+    ) -> Option<(&'a str, &'a str, &'a str)> {
+        crate::mail::signature::split(draft_id, body)
+    }
+
+    /// Validates one PNG or JPEG signature image from its bytes: at most 1 MiB and 4,000,000
+    /// pixels. Returns `(mime_type, width, height)`.
+    pub fn validate_signature_image(bytes: &[u8]) -> Result<(&'static str, u32, u32), String> {
+        crate::mail::signature::validate_image(bytes)
+    }
+}
+
 /// A mailbox's profile as Settings › 账号 edits it (`AccountProfileFields`): the sender name,
 /// the signature, and the mailbox's alias and group (`accountOrganization`), which are kept
 /// with the app's settings.
@@ -154,6 +176,65 @@ impl Core {
         Ok(())
     }
 
+    /// The stored rich signature format for `account_id`, when it is valid and was saved for
+    /// this plain text. Never rewrites anything.
+    pub fn signature_html(&self, account_id: &str, plain: &str) -> Result<Option<String>> {
+        Ok(self.database().signature_html(account_id, plain)?)
+    }
+
+    /// `edit_account_profile` together with the account's rich signature format: the plain
+    /// text and format are compared as one pair, so a change made elsewhere in either is not
+    /// overwritten, and a changed text without a new format drops the old one.
+    pub fn edit_account_profile_with_signature(
+        &self,
+        account_id: &str,
+        original: &AccountProfile,
+        updated: &AccountProfile,
+        original_html: Option<&str>,
+        updated_html: Option<&str>,
+    ) -> Result<()> {
+        let fields = |p: &AccountProfile| AccountProfileFields {
+            display_name: p.display_name.clone(),
+            signature: p.signature.clone(),
+            organization: AccountOrganization::default(),
+        };
+        self.database().edit_account_profile_with_signature(
+            account_id,
+            fields(original),
+            fields(updated),
+            original_html,
+            updated_html,
+        )?;
+        crate::icloud::touched(self.host());
+        Ok(())
+    }
+
+    /// `edit_mailbox_profile` together with the account's rich signature format, saved in the
+    /// same transaction as the name, signature and organization.
+    pub fn edit_mailbox_profile_with_signature(
+        &self,
+        account_id: &str,
+        original: &MailboxProfile,
+        updated: &MailboxProfile,
+        original_html: Option<&str>,
+        updated_html: Option<&str>,
+    ) -> Result<()> {
+        let fields = |p: &MailboxProfile| AccountProfileFields {
+            display_name: p.display_name.clone(),
+            signature: p.signature.clone(),
+            organization: AccountOrganization { alias: p.alias.clone(), group: p.group.clone() },
+        };
+        self.database().edit_account_profile_with_signature(
+            account_id,
+            fields(original),
+            fields(updated),
+            original_html,
+            updated_html,
+        )?;
+        crate::icloud::touched(self.host());
+        Ok(())
+    }
+
     /// `get_cache_stats`: the messages kept locally and the bytes of their stored bodies.
     pub fn cache_stats(&self) -> Result<(i64, i64)> {
         Ok(self.database().get_cache_stats()?)
@@ -223,5 +304,335 @@ mod tests {
         let after = json!({ "theme": "dark" });
         assert_eq!(merge_known_fields(Some(json!("garbage")), &json!({}), &after), after);
         assert_eq!(merge_known_fields(None, &json!({}), &after), after);
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+    use crate::models::{Account, AuthMethod, ProviderCapabilities, ProviderKind, ServerConfig};
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+
+    const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    const TABLE_FIXTURE: &str = "<table><tr><td><strong>甲</strong></td><td><span style=\"font-size:12pt;color:#1259aa\">乙</span></td></tr></table>";
+
+    fn png_bytes() -> Vec<u8> {
+        BASE64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==").unwrap()
+    }
+
+    fn jpeg_bytes() -> Vec<u8> {
+        vec![
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x03, 0x03, 0x01, 0x22,
+            0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9,
+        ]
+    }
+
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 24];
+        bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes[8..12].copy_from_slice(&13u32.to_be_bytes());
+        bytes[12..16].copy_from_slice(b"IHDR");
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        bytes
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "waftmail-core-signature-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    fn account(id: &str, signature: &str) -> Account {
+        Account {
+            id: id.into(),
+            email: format!("{id}@example.test"),
+            display_name: "Fixture".into(),
+            provider: ProviderKind::CustomImap,
+            auth_method: AuthMethod::Password,
+            color: "#0090FF".into(),
+            signature: signature.into(),
+            server_config: ServerConfig::default(),
+            capabilities: ProviderCapabilities {
+                labels: false,
+                threading: "references".into(),
+                server_search: false,
+                drafts: false,
+                send_as: false,
+                change_stream: "poll".into(),
+                realtime: "none".into(),
+            },
+            needs_reauth: false,
+            last_synced_at: None,
+            unread_count: 0,
+            created_at: 1,
+        }
+    }
+
+    fn html_with_logo() -> String {
+        format!(
+            "{TABLE_FIXTURE}<p><img src=\"data:image/png;base64,{PNG_BASE64}\" alt=\"logo\"></p>"
+        )
+    }
+
+    #[test]
+    fn signature_framing_round_trips_and_binds_to_draft_id() {
+        let html = "<p>Best,<br><strong>Alex</strong></p>";
+        let wrapped = AccountProfile::wrap_signature("draft:abc-1", html);
+        assert!(wrapped.starts_with("<!--waftmail-signature:v1:"));
+        assert!(wrapped.ends_with("-->"));
+        assert!(wrapped.contains(html));
+        let open_end = wrapped.find("-->").unwrap();
+        let token = &wrapped["<!--waftmail-signature:v1:".len()..open_end];
+        assert!(!token.is_empty());
+        assert!(token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(
+            AccountProfile::split_signature("draft:abc-1", &wrapped),
+            Some(("", html, ""))
+        );
+
+        let body = format!("<p>Before</p>{wrapped}<blockquote>Quote</blockquote>");
+        assert_eq!(
+            AccountProfile::split_signature("draft:abc-1", &body),
+            Some(("<p>Before</p>", html, "<blockquote>Quote</blockquote>"))
+        );
+        // A different draft never matches.
+        assert_eq!(AccountProfile::split_signature("draft:abc-2", &body), None);
+        // Two blocks (or a duplicated marker) are not a unique pair.
+        let twice = format!("{wrapped}{wrapped}");
+        assert_eq!(AccountProfile::split_signature("draft:abc-1", &twice), None);
+        // An unpaired marker is refused.
+        let open_only = &wrapped[..open_end + 3];
+        assert_eq!(AccountProfile::split_signature("draft:abc-1", open_only), None);
+        // The encoding is comment-safe even when the draft id contains comment syntax.
+        let tricky = "draft:一-->二--<tag>";
+        let wrapped = AccountProfile::wrap_signature(tricky, html);
+        let open_end = wrapped.find("-->").unwrap();
+        let token = &wrapped["<!--waftmail-signature:v1:".len()..open_end];
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            AccountProfile::split_signature(tricky, &format!("x{wrapped}y")),
+            Some(("x", html, "y"))
+        );
+    }
+
+    #[test]
+    fn signature_image_validation_checks_header_size_and_pixels() {
+        assert_eq!(
+            AccountProfile::validate_signature_image(&png_bytes()),
+            Ok(("image/png", 1, 1))
+        );
+        assert_eq!(
+            AccountProfile::validate_signature_image(&jpeg_bytes()),
+            Ok(("image/jpeg", 3, 2))
+        );
+        for invalid in [
+            b"GIF89a\x01\x00\x01\x00".to_vec(),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec(),
+            b"not an image".to_vec(),
+            Vec::new(),
+            vec![0xff, 0xd8, 0xff, 0xd9],
+        ] {
+            assert!(AccountProfile::validate_signature_image(&invalid).is_err());
+        }
+        // Dimensions come from the header before any pixels are decoded.
+        let mut huge = png_header(3000, 3000);
+        huge.extend_from_slice(&[0u8; 64]);
+        let error = AccountProfile::validate_signature_image(&huge).unwrap_err();
+        assert!(error.contains("400"), "{error}");
+        let mut empty = png_header(0, 10);
+        empty.extend_from_slice(&[0u8; 64]);
+        assert!(AccountProfile::validate_signature_image(&empty).is_err());
+        // Size is checked before decoding too.
+        let mut oversized = png_header(1, 1);
+        oversized.resize(1024 * 1024 + 1, 0);
+        let error = AccountProfile::validate_signature_image(&oversized).unwrap_err();
+        assert!(error.contains("1 MB"), "{error}");
+    }
+
+    #[test]
+    fn signature_core_saves_reads_and_invalidates_html_with_plain_text() {
+        let dir = scratch("core");
+        let core = Core::open(&dir).unwrap();
+        core.database()
+            .insert_account(&account("acct-a", "Best,\r\nAlex"))
+            .unwrap();
+        let html = html_with_logo();
+
+        // First save: legacy CRLF bytes stay, LF text and HTML are stored together.
+        let original = AccountProfile {
+            display_name: "Fixture".into(),
+            signature: "Best,\nAlex".into(),
+        };
+        core.edit_account_profile_with_signature(
+            "acct-a",
+            &original,
+            &original,
+            None,
+            Some(&html),
+        )
+        .unwrap();
+        assert_eq!(core.signature_html("acct-a", "Best,\nAlex").unwrap(), Some(html.clone()));
+        assert_eq!(core.signature_html("acct-a", "Best,\r\nAlex").unwrap(), Some(html.clone()));
+        assert_eq!(core.signature_html("acct-a", "Other").unwrap(), None);
+        let saved = core.list_accounts().unwrap().into_iter().next().unwrap();
+        assert_eq!(saved.signature, "Best,\r\nAlex");
+
+        // Format-only change.
+        let updated = "<p><em>Best</em></p>";
+        core.edit_account_profile_with_signature(
+            "acct-a",
+            &original,
+            &original,
+            Some(&html),
+            Some(updated),
+        )
+        .unwrap();
+        assert_eq!(core.signature_html("acct-a", "Best,\nAlex").unwrap(), Some(updated.into()));
+
+        // A stale pair is refused with the app's message and changes nothing.
+        let refused = core
+            .edit_account_profile_with_signature(
+                "acct-a",
+                &original,
+                &original,
+                None,
+                Some(&html),
+            )
+            .unwrap_err();
+        assert!(refused.message().contains("邮箱资料已更新"), "{refused}");
+        assert_eq!(core.signature_html("acct-a", "Best,\nAlex").unwrap(), Some(updated.into()));
+
+        // Invalid HTML is refused and keeps the old format.
+        let refused = core
+            .edit_account_profile_with_signature(
+                "acct-a",
+                &original,
+                &original,
+                Some(updated),
+                Some("<script>alert(1)</script>"),
+            )
+            .unwrap_err();
+        assert!(!refused.message().is_empty());
+        assert_eq!(core.signature_html("acct-a", "Best,\nAlex").unwrap(), Some(updated.into()));
+
+        // Changing text with a new format replaces both; the old text has no format.
+        let renamed = AccountProfile {
+            display_name: "Renamed".into(),
+            signature: "Kind regards".into(),
+        };
+        let new_html = "<p><strong>Kind regards</strong></p>";
+        core.edit_account_profile_with_signature(
+            "acct-a",
+            &original,
+            &renamed,
+            Some(updated),
+            Some(new_html),
+        )
+        .unwrap();
+        assert_eq!(core.signature_html("acct-a", "Kind regards").unwrap(), Some(new_html.into()));
+        assert_eq!(core.signature_html("acct-a", "Best,\nAlex").unwrap(), None);
+        let saved = core.list_accounts().unwrap().into_iter().next().unwrap();
+        assert_eq!((saved.display_name.as_str(), saved.signature.as_str()), ("Renamed", "Kind regards"));
+
+        // The old entrypoint changing only the name keeps the format; changing the text
+        // drops it.
+        core.edit_account_profile(
+            "acct-a",
+            &renamed,
+            &AccountProfile {
+                display_name: "Name only".into(),
+                signature: "Kind regards".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(core.signature_html("acct-a", "Kind regards").unwrap(), Some(new_html.into()));
+        core.edit_account_profile(
+            "acct-a",
+            &AccountProfile {
+                display_name: "Name only".into(),
+                signature: "Kind regards".into(),
+            },
+            &AccountProfile {
+                display_name: "Name only".into(),
+                signature: "Plain only".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(core.signature_html("acct-a", "Plain only").unwrap(), None);
+        assert_eq!(core.signature_html("acct-a", "Kind regards").unwrap(), None);
+
+        // 编辑邮箱 saves the alias and group together with the format.
+        let mailbox_original = MailboxProfile {
+            display_name: "Name only".into(),
+            signature: "Plain only".into(),
+            alias: String::new(),
+            group: String::new(),
+        };
+        let mailbox_updated = MailboxProfile {
+            display_name: "Name only".into(),
+            signature: "Plain only".into(),
+            alias: "工作".into(),
+            group: "公司".into(),
+        };
+        let mailbox_html = "<p><u>Plain only</u></p>";
+        core.edit_mailbox_profile_with_signature(
+            "acct-a",
+            &mailbox_original,
+            &mailbox_updated,
+            None,
+            Some(mailbox_html),
+        )
+        .unwrap();
+        assert_eq!(core.signature_html("acct-a", "Plain only").unwrap(), Some(mailbox_html.into()));
+        let organization = core.settings().unwrap().account_organization;
+        assert_eq!(organization["acct-a"].alias, "工作");
+
+        // A stored format that no longer validates is not handed out on read.
+        {
+            let conn = rusqlite::Connection::open(core.database_path()).unwrap();
+            conn.execute(
+                "INSERT INTO account_signature_html(account_id, plain, html, updated_at)
+                 VALUES (?1, 'Plain only', '<script>alert(1)</script>', 0)
+                 ON CONFLICT(account_id) DO UPDATE SET plain=excluded.plain, html=excluded.html",
+                ["acct-a"],
+            )
+            .unwrap();
+        }
+        assert_eq!(core.signature_html("acct-a", "Plain only").unwrap(), None);
+        core.edit_mailbox_profile_with_signature(
+            "acct-a",
+            &mailbox_updated,
+            &mailbox_updated,
+            Some("<script>alert(1)</script>"),
+            Some(mailbox_html),
+        )
+        .unwrap();
+
+        // Closing and reopening keeps the format and settings.
+        drop(core);
+        let core = Core::open(&dir).unwrap();
+        assert_eq!(core.signature_html("acct-a", "Plain only").unwrap(), Some(mailbox_html.into()));
+        assert_eq!(core.settings().unwrap().account_organization["acct-a"].alias, "工作");
+
+        // Clearing the signature removes the format too.
+        let cleared = MailboxProfile {
+            signature: String::new(),
+            ..mailbox_updated.clone()
+        };
+        core.edit_mailbox_profile_with_signature(
+            "acct-a",
+            &mailbox_updated,
+            &cleared,
+            Some(mailbox_html),
+            None,
+        )
+        .unwrap();
+        assert_eq!(core.signature_html("acct-a", "").unwrap(), None);
+        assert_eq!(core.signature_html("acct-a", "Plain only").unwrap(), None);
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -870,14 +870,35 @@ async fn apply_single_graph_action(
     Ok(())
 }
 
+// Legacy payload fixtures inspect raw requests, including rejected ones. Never use
+// this infallible helper for delivery: send_graph_at must propagate validation errors.
+#[cfg(test)]
 pub(crate) fn graph_send_payload(req: &ComposeRequest) -> serde_json::Value {
+    graph_send_payload_checked(req)
+        .unwrap_or_else(|_| graph_send_payload_with(req, &req.html_body, &[]))
+}
+
+/// The sendMail payload with a matching signature block validated and its embedded images
+/// turned into inline attachments. A malformed or invalid matching block is an error.
+pub(crate) fn graph_send_payload_checked(req: &ComposeRequest) -> Result<serde_json::Value, String> {
+    match super::signature::prepare_outgoing(req.draft_id.as_deref(), &req.html_body)? {
+        Some(prepared) => Ok(graph_send_payload_with(req, &prepared.html, &prepared.images)),
+        None => Ok(graph_send_payload_with(req, &req.html_body, &[])),
+    }
+}
+
+fn graph_send_payload_with(
+    req: &ComposeRequest,
+    html_body: &str,
+    inline: &[super::signature::OutgoingImage],
+) -> serde_json::Value {
     let recipients = |addresses: &[String]| {
         addresses
             .iter()
             .map(|addr| serde_json::json!({ "emailAddress": { "address": addr.trim() } }))
             .collect::<Vec<_>>()
     };
-    let attachments: Vec<_> = req
+    let mut attachments: Vec<serde_json::Value> = req
         .attachments
         .iter()
         .map(|att| {
@@ -889,13 +910,23 @@ pub(crate) fn graph_send_payload(req: &ComposeRequest) -> serde_json::Value {
             })
         })
         .collect();
+    for image in inline {
+        attachments.push(serde_json::json!({
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": image.filename,
+            "contentType": image.mime_type,
+            "contentBytes": BASE64.encode(&image.bytes),
+            "isInline": true,
+            "contentId": image.cid,
+        }));
+    }
 
     serde_json::json!({
         "message": {
             "subject": req.subject,
             "body": {
                 "contentType": "HTML",
-                "content": req.html_body,
+                "content": html_body,
             },
             "toRecipients": recipients(&req.to),
             "ccRecipients": recipients(&req.cc),
@@ -910,6 +941,13 @@ pub(crate) fn validate_send_attachments(req: &ComposeRequest) -> Result<(), Stri
     for attachment in &req.attachments {
         if super::files::attachment_size(attachment)? >= 3_000_000 {
             return Err(format!("Outlook 的当前发送方式要求每个附件小于 3 MB，请调整附件「{}」。", attachment.filename));
+        }
+    }
+    if let Some(prepared) = super::signature::prepare_outgoing(req.draft_id.as_deref(), &req.html_body)? {
+        for image in &prepared.images {
+            if image.bytes.len() as u64 >= 3_000_000 {
+                return Err(format!("Outlook 的当前发送方式要求每个附件小于 3 MB，请调整签名图片「{}」。", image.filename));
+            }
         }
     }
     Ok(())
@@ -1016,7 +1054,10 @@ pub(crate) async fn send_graph_at(
     access_token: &str,
     req: &ComposeRequest,
 ) -> SendResponse {
-    let payload = graph_send_payload(req);
+    let payload = match graph_send_payload_checked(req) {
+        Ok(payload) => payload,
+        Err(detail) => return SendResponse { outcome: SendOutcome::Failed, message_id: None, detail },
+    };
 
     let client = match crate::http::one_mail_request(via, None) {
         Ok(client) => client,

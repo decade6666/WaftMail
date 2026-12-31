@@ -2,7 +2,10 @@
 
 use waftmail_rich_text::html::serialize::{escape_attr, escape_text};
 
-use super::{Align, Block, Image, ImageMime, ImageSource, Inline, List, Paragraph, SignatureDocument, Table, TextStyle};
+use super::{
+    Align, Block, Image, ImageMime, ImageSource, Inline, List, Paragraph, ParagraphProps, SignatureDocument, Table, TableCell,
+    TextStyle, VerticalAlign, Width,
+};
 
 fn format_pt(value: f32) -> String {
     let rounded = (value * 100.0).round() / 100.0;
@@ -103,15 +106,42 @@ fn write_inlines(inlines: &[Inline], out: &mut String) {
             Inline::Text { text, style } => write_text(out, text, style),
             Inline::Break => out.push_str("<br>"),
             Inline::Image(image) => write_image(out, image),
+            Inline::ParagraphProps(_) => {}
         }
     }
 }
 
+fn paragraph_props(paragraph: &Paragraph) -> Option<&ParagraphProps> {
+    paragraph.inlines.iter().find_map(|inline| match inline {
+        Inline::ParagraphProps(props) => Some(props),
+        _ => None,
+    })
+}
+
 fn write_paragraph(paragraph: &Paragraph, out: &mut String) {
+    let mut decls: Vec<String> = Vec::new();
     match paragraph.align {
-        Align::Left => out.push_str("<p>"),
-        Align::Center => out.push_str("<p style=\"text-align: center;\">"),
-        Align::Right => out.push_str("<p style=\"text-align: right;\">"),
+        Align::Left => {}
+        Align::Center => decls.push("text-align: center;".to_string()),
+        Align::Right => decls.push("text-align: right;".to_string()),
+    }
+    if let Some(props) = paragraph_props(paragraph) {
+        if props.margin_zero {
+            decls.push("margin: 0;".to_string());
+        }
+        if let Some(background) = &props.background {
+            decls.push(format!("background-color: {background};"));
+        }
+        if let Some(size) = props.font_size_pt {
+            decls.push(format!("font-size: {}pt;", format_pt(size)));
+        }
+    }
+    if decls.is_empty() {
+        out.push_str("<p>");
+    } else {
+        out.push_str("<p style=\"");
+        escape_attr(&decls.join(" "), out);
+        out.push_str("\">");
     }
     write_inlines(&paragraph.inlines, out);
     out.push_str("</p>");
@@ -139,25 +169,76 @@ fn write_list(list: &List, out: &mut String) {
     out.push_str(if list.ordered { "</ol>" } else { "</ul>" });
 }
 
+fn write_width(width: Width) -> String {
+    match width {
+        Width::Px(value) => format!("{}px", format_pt(value)),
+        Width::Pt(value) => format!("{}pt", format_pt(value)),
+        Width::Percent(value) => format!("{}%", format_pt(value)),
+    }
+}
+
 fn write_table(table: &Table, out: &mut String) {
     if table.rows.is_empty() {
         return;
     }
-    out.push_str("<table><tbody>");
+    out.push_str("<table");
+    if table.borderless {
+        out.push_str(" border=\"0\"");
+    }
+    if let Some(padding) = table.cell_padding {
+        out.push_str(&format!(" cellpadding=\"{padding}\""));
+    }
+    if let Some(width) = table.width {
+        out.push_str(" style=\"width: ");
+        out.push_str(&write_width(width));
+        out.push_str(";\"");
+    }
+    out.push_str("><tbody>");
     for row in &table.rows {
         out.push_str("<tr>");
         for cell in row {
-            out.push_str("<td>");
-            if cell.blocks.is_empty() {
-                out.push_str("<p></p>");
-            } else {
-                write_blocks(&cell.blocks, out);
-            }
-            out.push_str("</td>");
+            write_cell(cell, out);
         }
         out.push_str("</tr>");
     }
     out.push_str("</tbody></table>");
+}
+
+fn write_cell(cell: &TableCell, out: &mut String) {
+    let mut decls: Vec<String> = Vec::new();
+    if let Some(padding) = cell.padding {
+        decls.push(format!(
+            "padding: {}pt {}pt {}pt {}pt;",
+            format_pt(padding.top),
+            format_pt(padding.right),
+            format_pt(padding.bottom),
+            format_pt(padding.left)
+        ));
+    }
+    if let Some(vertical_align) = cell.vertical_align {
+        let value = match vertical_align {
+            VerticalAlign::Top => "top",
+            VerticalAlign::Middle => "middle",
+            VerticalAlign::Bottom => "bottom",
+        };
+        decls.push(format!("vertical-align: {value};"));
+    }
+    if let Some(width) = cell.width {
+        decls.push(format!("width: {};", write_width(width)));
+    }
+    out.push_str("<td");
+    if !decls.is_empty() {
+        out.push_str(" style=\"");
+        escape_attr(&decls.join(" "), out);
+        out.push_str("\"");
+    }
+    out.push('>');
+    if cell.blocks.is_empty() {
+        out.push_str("<p></p>");
+    } else {
+        write_blocks(&cell.blocks, out);
+    }
+    out.push_str("</td>");
 }
 
 fn write_blocks(blocks: &[Block], out: &mut String) {
@@ -184,6 +265,7 @@ fn inline_text(inline: &Inline) -> String {
             ImageSource::Data { .. } => image.alt.clone().unwrap_or_default(),
             ImageSource::Missing => image.alt.clone().unwrap_or_else(|| "图片缺失".to_string()),
         },
+        Inline::ParagraphProps(_) => String::new(),
     }
 }
 

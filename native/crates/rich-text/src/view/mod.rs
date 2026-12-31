@@ -24,11 +24,13 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::editor::{Editor, Format, KeyEvent};
+use crate::editor::{Editor, Format, KeyEvent, PasteOutcome};
 use crate::flat::FlatText;
 use crate::state::Selection;
 
+pub use crate::block::BlockImporter;
 pub use layout::FONT_SIZE;
+pub use pasteboard::has_html as clipboard_has_html;
 pub use theme::{parse_css_color, EditorTheme};
 
 use element::EditorElement;
@@ -113,6 +115,11 @@ pub struct SpellRun {
 /// Draws a [`SpellRun`] (the host's marker: WebKit's dots on the Mac).
 pub type SpellPainter = Rc<dyn Fn(&mut Window, SpellRun)>;
 
+/// Draws a formatted block: called with the canonical HTML, available width, theme and window
+/// to measure its height, returning a painter for the block's top-left in window coordinates.
+pub type BlockPainter =
+    fn(&str, Pixels, EditorTheme, &mut Window) -> (Pixels, Box<dyn Fn(Point<Pixels>, &mut Window, &mut App)>);
+
 /// What the editor tells its host.
 #[derive(Clone, Debug)]
 pub enum RichTextEvent {
@@ -131,6 +138,12 @@ pub enum RichTextEvent {
     /// A secondary click, after it selected what WebKit selects before showing a
     /// contenteditable's menu: the host shows the menu.
     SecondaryClick(SecondaryClick),
+    /// Double click on a formatted block: the host opens its editor
+    /// (`selected_block_html`, `replace_selected_block`).
+    EditBlock,
+    /// Markup was refused (a table the host importer rejected, or nesting beyond the limit);
+    /// the document and selection were left unchanged.
+    PasteRejected,
 }
 
 /// What a secondary click left selected, for the host's menu.
@@ -210,6 +223,8 @@ pub struct RichTextEditor {
     /// Whether a secondary click selects the word under it (WebKit on the Mac) or only moves
     /// the caret there (WebView2, WebKitGTK).
     secondary_click_selects_word: bool,
+    /// Host painter for atomic formatted blocks (opt-in via [`Self::set_block_support`]).
+    block_painter: Option<BlockPainter>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -330,8 +345,20 @@ impl RichTextEditor {
     /// An editor holding `initial_html` (parsed as TipTap's `content` option), showing
     /// `placeholder` while empty.
     pub fn new(initial_html: &str, placeholder: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::from_editor(Editor::new(initial_html), placeholder.into(), window, cx)
+    }
+
+    pub fn new_with_blocks(
+        html: &str, placeholder: impl Into<SharedString>, importer: BlockImporter, painter: BlockPainter,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::from_editor(Editor::new_with_blocks(html, importer), placeholder.into(), window, cx);
+        view.block_painter = Some(painter);
+        view
+    }
+
+    fn from_editor(editor: Editor, placeholder: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
-        let editor = Editor::new(initial_html);
         let subscriptions = vec![
             cx.on_focus(&focus_handle, window, |this, _window, cx| {
                 this.restart_blink(cx);
@@ -354,7 +381,7 @@ impl RichTextEditor {
         RichTextEditor {
             editor,
             focus_handle,
-            placeholder: placeholder.into(),
+            placeholder,
             theme: None,
             min_height: px(240.),
             marked: None,
@@ -376,6 +403,7 @@ impl RichTextEditor {
             spelling: Vec::new(),
             spell_painter: None,
             secondary_click_selects_word: cfg!(target_os = "macos"),
+            block_painter: None,
             _subscriptions: subscriptions,
         }
     }
@@ -462,6 +490,15 @@ impl RichTextEditor {
         self.scroll_handle = handle;
     }
 
+    /// Enables atomic formatted blocks: `importer` sanitizes tables entering the document and
+    /// `painter` measures and draws them. Call before loading the initial HTML (main creates
+    /// the editor empty, calls this, then `set_html`).
+    pub fn set_block_support(&mut self, importer: BlockImporter, painter: BlockPainter) {
+        self.editor.set_block_importer(Some(importer));
+        self.block_painter = Some(painter);
+        self.layout_cache = None;
+    }
+
     // -----------------------------------------------------------------------------------------
     // State upkeep
 
@@ -499,7 +536,15 @@ impl RichTextEditor {
             }
         }
         let placeholder = key.placeholder.then(|| self.placeholder.to_string());
-        let layout = Rc::new(DocLayout::build(self.editor.doc(), width, key.theme, key.marked.clone(), placeholder.as_deref(), window));
+        let layout = Rc::new(DocLayout::build(
+            self.editor.doc(),
+            width,
+            key.theme,
+            key.marked.clone(),
+            placeholder.as_deref(),
+            self.block_painter,
+            window,
+        ));
         self.layout_cache = Some((key, layout.clone()));
         layout
     }
@@ -775,8 +820,23 @@ impl RichTextEditor {
     // Clipboard
 
     fn paste(&mut self, plain: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else { return };
-        self.paste_from(&item, pasteboard::read_html, plain, window, cx);
+        // One clipboard snapshot: when the Windows sequence changes while reading, discard it
+        // rather than mixing an item with HTML from a different copy.
+        let seq_before = pasteboard::sequence();
+        let item = cx.read_from_clipboard();
+        let html = pasteboard::read_html();
+        let seq_after = pasteboard::sequence();
+        if !sequence_stable(seq_before, seq_after) {
+            return;
+        }
+        match system_paste(item, html, plain) {
+            SystemPaste::Item { item, html } => self.paste_from(&item, || html, plain, window, cx),
+            // Windows HTML-only: GPUI may have no item while the clipboard carries HTML Format.
+            SystemPaste::HtmlOnly(html) => {
+                let _ = self.paste_text_html(None, Some(&html), false, window, cx);
+            }
+            SystemPaste::Nothing => {}
+        }
     }
 
     /// A paste of `item` as Command-V pastes the clipboard's, without the system pasteboard
@@ -801,10 +861,35 @@ impl RichTextEditor {
         if text.is_none() && html.is_none() {
             return;
         }
-        self.marked = None;
-        self.editor.paste(text.as_deref(), html.as_deref(), plain);
-        self.goal_x = None;
-        self.sync(window, cx);
+        let _ = self.paste_text_html(text.as_deref(), html.as_deref(), plain, window, cx);
+    }
+
+    fn paste_text_html(
+        &mut self,
+        text: Option<&str>,
+        html: Option<&str>,
+        plain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let outcome = self.editor.paste_with_outcome(text, html, plain);
+        self.finish_paste(outcome, window, cx)
+    }
+
+    fn finish_paste(&mut self, outcome: PasteOutcome, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match outcome {
+            PasteOutcome::Applied => {
+                self.marked = None;
+                self.goal_x = None;
+                self.sync(window, cx);
+                true
+            }
+            PasteOutcome::Rejected => {
+                cx.emit(RichTextEvent::PasteRejected);
+                false
+            }
+            PasteOutcome::NotApplied => false,
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -901,8 +986,30 @@ impl RichTextEditor {
 
     /// Puts `html` in place of the selection, as a paste of it does.
     pub fn insert_html(&mut self, html: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let done = self.editor.paste_html(html);
-        self.sync(window, cx);
+        self.paste_text_html(None, Some(html), false, window, cx)
+    }
+
+    /// Explicit "paste HTML source": the text is treated as HTML markup, with tables through
+    /// the host importer; the selection is replaced only when accepted.
+    pub fn paste_html_source(&mut self, html: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let outcome = self.editor.paste_html_source(html);
+        self.finish_paste(outcome, window, cx)
+    }
+
+    /// The canonical HTML of the selected formatted block, for the host's block editor.
+    pub fn selected_block_html(&self) -> Option<String> {
+        self.editor.selected_block_html()
+    }
+
+    /// Replaces the selected formatted block with `html` (imported by the host sanitizer) as
+    /// one undo step. False when no block is selected or the markup is refused.
+    pub fn replace_selected_block(&mut self, html: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let done = self.editor.replace_selected_block(html);
+        if done {
+            self.marked = None;
+            self.goal_x = None;
+            self.sync(window, cx);
+        }
         done
     }
 
@@ -974,7 +1081,9 @@ impl RichTextEditor {
                     let sel = self.text_selection(pos, pos);
                     self.set_selection(sel, upstream);
                 }
-                (None, Some(Hit::Rule { pos })) => self.set_selection(Selection::Node { pos }, false),
+                (None, Some(Hit::Rule { pos })) | (None, Some(Hit::Block { pos })) => {
+                    self.set_selection(Selection::Node { pos }, false)
+                }
                 (None, None) => {}
             }
             self.sync(window, cx);
@@ -986,10 +1095,19 @@ impl RichTextEditor {
         let start = layout.caret_bounds(from, false).unwrap_or_default();
         let width = layout.caret_bounds(to, true).filter(|end| end.origin.y == start.origin.y).map_or(px(0.), |end| end.origin.x - start.origin.x);
         let selection_bounds = Bounds::new(start.origin + bounds.origin, size(width, start.size.height));
+        // FlatText intentionally only exposes editable paragraphs to the IME. A table
+        // still has a selection for Cut/Copy in the native menu, even in an empty body.
+        let (text, selected) = if self.editor.selected_block_html().is_some() {
+            let text = self.editor.copy()?.text;
+            let selected = 0..text.len();
+            (text, selected)
+        } else {
+            (flat.text.clone(), byte(from)..byte(to))
+        };
         Some(SecondaryClick {
             position,
-            text: flat.text.clone(),
-            selected: byte(from)..byte(to),
+            text,
+            selected,
             selection_bounds,
             marks: [self.is_active(Format::Bold), self.is_active(Format::Italic), self.is_active(Format::Underline)],
             can_undo: self.editor.can_undo(),
@@ -1019,6 +1137,15 @@ impl RichTextEditor {
                 self.drag = None;
                 self.set_selection(Selection::Node { pos }, false);
             }
+            Hit::Block { pos } => {
+                self.drag = None;
+                self.set_selection(Selection::Node { pos }, false);
+                self.sync(window, cx);
+                if ev.click_count == 2 {
+                    cx.emit(RichTextEvent::EditBlock);
+                }
+                return;
+            }
             Hit::Text { pos, upstream } => {
                 let doc = self.editor.doc().clone();
                 if ev.modifiers.shift && ev.click_count == 1 {
@@ -1047,7 +1174,7 @@ impl RichTextEditor {
         let Some(hit) = layout.hit(position - bounds.origin) else { return };
         let (pos, upstream) = match hit {
             Hit::Text { pos, upstream } => (pos, upstream),
-            Hit::Rule { pos } => (pos, false),
+            Hit::Rule { pos } | Hit::Block { pos } => (pos, false),
         };
         let (o0, o1) = drag.origin;
         let (anchor, head) = match drag.granularity {
@@ -1070,6 +1197,35 @@ impl RichTextEditor {
 }
 
 const CLIPBOARD_HTML_KEY: &str = "waftmail_rich_text_html";
+
+/// A clipboard snapshot that stayed consistent while it was read (the Windows clipboard
+/// sequence is `None` where the platform has no change counter).
+fn sequence_stable(before: Option<u32>, after: Option<u32>) -> bool {
+    match (before, after) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+enum SystemPaste {
+    Item { item: ClipboardItem, html: Option<String> },
+    HtmlOnly(String),
+    Nothing,
+}
+
+/// What a normal or plain paste takes from the snapshot: GPUI's item (with the pasteboard's HTML
+/// as its fallback flavour) when there is one; on Windows a clipboard holding only `HTML Format`
+/// can leave GPUI with no item, so normal paste uses that HTML; plain paste never does.
+fn system_paste(item: Option<ClipboardItem>, html: Option<String>, plain: bool) -> SystemPaste {
+    match item {
+        Some(item) => SystemPaste::Item { item, html },
+        None if !plain => match html.filter(|h| !h.is_empty()) {
+            Some(html) => SystemPaste::HtmlOnly(html),
+            None => SystemPaste::Nothing,
+        },
+        None => SystemPaste::Nothing,
+    }
+}
 
 fn write_clipboard(data: &crate::clipboard::ClipboardData, cx: &mut App) {
     let meta = serde_json::json!({ CLIPBOARD_HTML_KEY: data.html });
@@ -1138,6 +1294,8 @@ impl Nav<'_> {
             match self.layout.blocks.get(j)? {
                 BlockBox::Rule(r) if !extend => return Some(Target::Node(r.pos)),
                 BlockBox::Rule(_) => continue,
+                BlockBox::Block(b) if !extend => return Some(Target::Node(b.pos)),
+                BlockBox::Block(_) => continue,
                 BlockBox::Text(t) => return Some(Target::Text(at(t), false)),
             }
         }
@@ -1241,6 +1399,8 @@ impl Nav<'_> {
                 match &self.layout.blocks[j] {
                     BlockBox::Rule(r) if !extend && rows == 1 => return Some(Target::Node(r.pos)),
                     BlockBox::Rule(_) => continue,
+                    BlockBox::Block(b) if !extend && rows == 1 => return Some(Target::Node(b.pos)),
+                    BlockBox::Block(_) => continue,
                     BlockBox::Text(nt) => {
                         i = j;
                         row = if backward { nt.rows.len() - 1 } else { 0 };
@@ -1386,7 +1546,7 @@ impl EntityInputHandler for RichTextEditor {
         let bounds = self.last_bounds?;
         let layout = self.current_layout(window)?;
         let pos = match layout.hit(point - bounds.origin)? {
-            Hit::Text { pos, .. } | Hit::Rule { pos } => pos,
+            Hit::Text { pos, .. } | Hit::Rule { pos } | Hit::Block { pos } => pos,
         };
         Some(self.flat().utf16_for_pos(pos))
     }
@@ -1542,5 +1702,27 @@ mod tests {
         let ev = key_event_for(&keystroke("enter", Modifiers { shift: true, ..Default::default() }, Some("\n"))).unwrap();
         assert_eq!((ev.key.as_str(), ev.shift), ("Enter", true));
         assert!(key_event_for(&keystroke("f13", Modifiers::default(), None)).is_none());
+    }
+
+    #[test]
+    fn html_only_windows_paste_is_used_for_normal_paste_but_not_plain_paste() {
+        let html = Some("<p><b>caption</b></p>".to_string());
+        assert!(matches!(
+            system_paste(None, html.clone(), false),
+            SystemPaste::HtmlOnly(ref h) if h == "<p><b>caption</b></p>"
+        ));
+        assert!(matches!(system_paste(None, html.clone(), true), SystemPaste::Nothing));
+        assert!(matches!(system_paste(None, Some(String::new()), false), SystemPaste::Nothing));
+        assert!(matches!(system_paste(None, None, false), SystemPaste::Nothing));
+        let item = ClipboardItem { entries: vec![string("hello")] };
+        assert!(matches!(system_paste(Some(item), html, false), SystemPaste::Item { .. }));
+    }
+
+    #[test]
+    fn a_clipboard_sequence_change_discards_the_snapshot() {
+        assert!(sequence_stable(Some(4), Some(4)));
+        assert!(!sequence_stable(Some(4), Some(5)));
+        assert!(sequence_stable(None, None));
+        assert!(sequence_stable(None, Some(5)));
     }
 }

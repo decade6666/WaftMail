@@ -2,7 +2,7 @@
 //! (`serializeForClipboard`, `parseFromClipboard`) with TipTap's clipboard text serializer.
 
 use crate::html::dom::{parse_body_raw, Dom, DomData, NodeId};
-use crate::html::parse::{parse_slice, ParseOptions, PreserveWs};
+use crate::html::parse::{parse_slice_checked, ParseOptions, PreserveWs};
 use crate::html::serialize::{fragment_to_html, text_between};
 use crate::model::{Attrs, Fragment, Mark, Node, ResolvedPos, Slice};
 use crate::schema::NodeType;
@@ -119,13 +119,12 @@ fn find_with_attr(dom: &Dom, id: NodeId, name: &str) -> Option<NodeId> {
 }
 
 fn find_tag(dom: &Dom, id: NodeId, tag: &str) -> Option<NodeId> {
-    for &c in dom.children(id) {
+    let mut stack: Vec<NodeId> = dom.children(id).iter().rev().copied().collect();
+    while let Some(c) = stack.pop() {
         if dom.tag(c) == Some(tag) {
             return Some(c);
         }
-        if let Some(f) = find_tag(dom, c, tag) {
-            return Some(f);
-        }
+        stack.extend(dom.children(c).iter().rev().copied());
     }
     None
 }
@@ -195,18 +194,31 @@ fn read_html(html: &str) -> (Dom, NodeId) {
 /// `parseFromClipboard(view, text, html, plainText, $context)`. Returns the slice and whether
 /// the HTML came from a ProseMirror editor (`data-pm-slice`).
 pub fn parse_from_clipboard(text: Option<&str>, html: Option<&str>, plain_text: bool, context: &ResolvedPos) -> (Option<Slice>, bool) {
+    parse_from_clipboard_blocks(text, html, plain_text, context, None).unwrap_or((None, false))
+}
+
+/// [`parse_from_clipboard`] with an opt-in table importer. A rejected table or markup nested
+/// beyond [`crate::block::MAX_HTML_DEPTH`] fails before the recursive parser runs.
+pub fn parse_from_clipboard_blocks(
+    text: Option<&str>,
+    html: Option<&str>,
+    plain_text: bool,
+    context: &ResolvedPos,
+    block_import: Option<crate::block::BlockImport>,
+) -> Result<(Option<Slice>, bool), crate::block::BlockRejected> {
     let in_code = context.parent().node_type().is_code();
     let text = text.filter(|t| !t.is_empty());
     let html = html.filter(|h| !h.is_empty());
     if html.is_none() && text.is_none() {
-        return (None, false);
+        return Ok((None, false));
     }
     let as_text = text.is_some() && (plain_text || in_code || html.is_none());
+    let block_import = if as_text { None } else { block_import };
     let (mut dom, mut root) = if as_text {
         let text = text.unwrap();
         if in_code {
             let t = text.replace("\r\n", "\n").replace('\r', "\n");
-            return (Some(Slice::new(Fragment::from_node(Node::text(t, Vec::new())), 0, 0)), false);
+            return Ok((Some(Slice::new(Fragment::from_node(Node::text(t, Vec::new())), 0, 0)), false));
         }
         let marks: Vec<Mark> = context.marks();
         let mut markup = String::new();
@@ -219,7 +231,18 @@ pub fn parse_from_clipboard(text: Option<&str>, html: Option<&str>, plain_text: 
         }
         parse_body_raw(&markup)
     } else {
-        let (mut dom, root) = read_html(html.unwrap());
+        let html = html.unwrap();
+        let (mut dom, root) = if block_import.is_some() {
+            // The ordinary ProseMirror reader unwraps row fragments down to the cells.
+            // Keep the table root for the host; html5ever handles meta elements itself.
+            let html = crate::cf_html::normalize_table_fragment(html.trim_start_matches('\u{feff}').to_owned());
+            parse_body_raw(&html)
+        } else {
+            read_html(html)
+        };
+        if !crate::block::dom_within_depth(&dom, root, crate::block::MAX_HTML_DEPTH) {
+            return Err(crate::block::BlockRejected);
+        }
         restore_replaced_spaces(&mut dom, root);
         (dom, root)
     };
@@ -235,15 +258,16 @@ pub fn parse_from_clipboard(text: Option<&str>, html: Option<&str>, plain_text: 
         }
     }
     let preserve = as_text || slice_data.is_some();
-    let mut slice = parse_slice(
+    let mut slice = parse_slice_checked(
         &mut dom,
         root,
         ParseOptions {
             preserve_whitespace: if preserve { Some(PreserveWs::Yes) } else { None },
             context: Some(context.clone()),
             clipboard_br_rule: true,
+            block_import,
         },
-    );
+    )?;
     if let Some((open_start, open_end, _, ctx)) = slice_data.clone() {
         slice = add_context(close_slice(slice, open_start, open_end), &ctx);
     } else {
@@ -257,7 +281,7 @@ pub fn parse_from_clipboard(text: Option<&str>, html: Option<&str>, plain_text: 
             let _ = (os, oe);
         }
     }
-    (Some(slice), slice_data.is_some())
+    Ok((Some(slice), slice_data.is_some()))
 }
 
 fn split_lines(text: &str) -> Vec<String> {

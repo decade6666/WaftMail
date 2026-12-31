@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    point, px, size, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point, ShapedLine, SharedString,
+    point, px, size, App, Bounds, Font, FontFeatures, FontStyle, FontWeight, Hsla, Pixels, Point, ShapedLine, SharedString,
     StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
 };
 
@@ -20,6 +20,7 @@ use crate::model::{Mark, Node};
 use crate::schema::{MarkType, NodeType};
 
 use super::theme::{parse_css_color, EditorTheme};
+use super::BlockPainter;
 
 pub const FONT_SIZE: f32 = 14.0;
 pub const LINE_HEIGHT: f32 = 14.0 * 1.65;
@@ -121,9 +122,18 @@ pub struct RuleBox {
     pub color: Hsla,
 }
 
+/// An atomic formatted block, measured by the host painter and painted by its closure.
+pub struct FormattedBox {
+    /// Document position before the block.
+    pub pos: usize,
+    pub bounds: Bounds<Pixels>,
+    pub paint: Box<dyn Fn(Point<Pixels>, &mut Window, &mut App)>,
+}
+
 pub enum BlockBox {
     Text(Box<TextBox>),
     Rule(RuleBox),
+    Block(FormattedBox),
 }
 
 impl BlockBox {
@@ -131,6 +141,7 @@ impl BlockBox {
         match self {
             BlockBox::Text(t) => (t.origin.y, t.origin.y + t.height),
             BlockBox::Rule(r) => (r.bounds.origin.y, r.bounds.origin.y + r.bounds.size.height),
+            BlockBox::Block(b) => (b.bounds.origin.y, b.bounds.origin.y + b.bounds.size.height),
         }
     }
 }
@@ -151,6 +162,8 @@ pub enum Hit {
     Text { pos: usize, upstream: bool },
     /// A horizontal rule (selected as a node).
     Rule { pos: usize },
+    /// A formatted block (selected as a node).
+    Block { pos: usize },
 }
 
 /// The style of a run of text, from its marks and the block around it.
@@ -232,6 +245,7 @@ struct Builder<'a> {
     window: &'a mut Window,
     theme: EditorTheme,
     marked: Option<Range<usize>>,
+    block_painter: Option<BlockPainter>,
     y: Pixels,
     pending_margin: Pixels,
     open_bars: Vec<(Pixels, Option<Pixels>)>,
@@ -270,6 +284,22 @@ impl Builder<'_> {
                     let color = if quote { self.theme.ink_2 } else { self.theme.ink };
                     self.blocks.push(BlockBox::Rule(RuleBox { pos, bounds: Bounds::new(point(x, top), size(width, px(1.))), color }));
                     self.y = top + px(1.);
+                }
+                NodeType::FormattedBlock => {
+                    marker = None;
+                    let top = self.place();
+                    let html = child.attrs().block_html.clone().unwrap_or_default();
+                    let (height, paint) = match self.block_painter {
+                        Some(painter) => painter(&html, width, self.theme, self.window),
+                        None => (px(0.), Box::new(|_: Point<Pixels>, _: &mut Window, _: &mut App| {}) as Box<dyn Fn(Point<Pixels>, &mut Window, &mut App)>),
+                    };
+                    let height = height.max(px(0.));
+                    self.blocks.push(BlockBox::Block(FormattedBox {
+                        pos,
+                        bounds: Bounds::new(point(x, top), size(width, height)),
+                        paint,
+                    }));
+                    self.y = top + height;
                 }
                 NodeType::Blockquote => {
                     self.margin(QUOTE_MARGIN);
@@ -393,6 +423,7 @@ impl DocLayout {
         theme: EditorTheme,
         marked: Option<Range<usize>>,
         placeholder: Option<&str>,
+        block_painter: Option<BlockPainter>,
         window: &mut Window,
     ) -> DocLayout {
         let width = width.max(px(1.));
@@ -400,6 +431,7 @@ impl DocLayout {
             window,
             theme,
             marked,
+            block_painter,
             y: px(0.),
             pending_margin: px(0.),
             open_bars: Vec::new(),
@@ -461,6 +493,15 @@ impl DocLayout {
             } else {
                 px(0.)
             };
+            if let BlockBox::Block(block) = b {
+                if p.y >= top && p.y < bottom && p.x >= block.bounds.origin.x && p.x <= block.bounds.origin.x + block.bounds.size.width {
+                    return Some(Hit::Block { pos: block.pos });
+                }
+                if top > p.y {
+                    break;
+                }
+                continue;
+            }
             if let BlockBox::Rule(_) = b {
                 // A rule is one pixel tall; it takes clicks within a few pixels of it.
                 if d > px(3.) {

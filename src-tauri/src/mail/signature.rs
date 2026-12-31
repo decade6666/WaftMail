@@ -236,6 +236,57 @@ mod signature_policy_tests {
         assert!(validate_html("<p><em>text</p></em>").is_err());
         assert!(validate_html("<p>text").is_err());
     }
+
+    #[test]
+    fn accepts_canonical_layout_tables_paragraphs_and_cells() {
+        let html = concat!(
+            r#"<table border="0" cellpadding="0" style="width: 375pt;"><tbody><tr>"#,
+            r#"<td style="padding: 9pt 9pt 9pt 9pt; vertical-align: top;">"#,
+            r#"<table border="0" cellpadding="0" style="width: 500px;"><tbody><tr>"#,
+            r#"<td style="padding: 0pt 0pt 0pt 0pt; vertical-align: top;">"#,
+            r#"<p style="margin: 0; font-size: 11pt;"><span style="font-family: Helvetica Neue, Arial, sans-serif; font-size: 11pt; color: rgb(0, 0, 0);"><strong>林晓岚</strong></span></p>"#,
+            r#"<p style="margin: 0; background-color: rgb(230, 230, 230); font-size: 12pt;"><span style="font-family: Helvetica Neue, Arial, sans-serif; font-size: 1pt; color: rgb(0, 0, 0); background-color: rgb(230, 230, 230);">&nbsp;</span></p>"#,
+            r#"</td></tr></tbody></table>"#,
+            r#"<p style="margin: 0; font-size: 9pt;"></p>"#,
+            r#"<table border="0" cellpadding="0" style="width: 500px;"><tbody><tr>"#,
+            r#"<td style="padding: 1.5pt 7.5pt 1.5pt 0pt; vertical-align: top; width: 54pt;"><p style="margin: 0; font-size: 9pt;"><span style="font-family: Helvetica Neue, Arial, sans-serif; font-size: 9pt; color: rgb(90, 90, 90);">邮箱</span></p></td>"#,
+            r#"<td style="padding: 1.5pt 7.5pt 1.5pt 0pt; vertical-align: top;"><p style="margin: 0; font-size: 10pt;"><a href="mailto:lin.xiaolan@example.test"><span style="font-family: Helvetica Neue, Arial, sans-serif; font-size: 10pt; color: rgb(18, 89, 170);">lin.xiaolan@example.test</span></a></p></td>"#,
+            r#"</tr></tbody></table>"#,
+            r#"<table border="0" cellpadding="0" style="width: 375pt;"><tbody><tr>"#,
+            r#"<td style="padding: 1.5pt 7.5pt 1.5pt 0pt; vertical-align: top;"><p style="margin: 0; font-size: 8.5pt;"><span style="font-family: Helvetica Neue, Arial, sans-serif; font-size: 8.5pt; color: rgb(90, 90, 90);">本邮件及附件仅供指定收件人查阅，请勿转发或复制。</span></p></td>"#,
+            r#"</tr></tbody></table></td></tr></tbody></table>"#,
+        );
+        assert!(validate_html(html).is_ok());
+        assert!(validate_html(r#"<table style="width: 100%;"><tbody><tr><td style="padding: 0pt; vertical-align: middle; width: 50%;">字</td></tr></tbody></table>"#).is_ok());
+    }
+
+    #[test]
+    fn rejects_unsafe_or_out_of_range_layout_styles() {
+        let cell = r#"<table><tbody><tr><td style="STYLE">字</td></tr></tbody></table>"#;
+        for bad in [
+            "padding: 200pt;",
+            "padding: 1pt 2pt 3pt 4pt 5pt;",
+            "padding: 1.5cm;",
+            "vertical-align: center;",
+            "color: red;",
+            "position: fixed;",
+            "width: 101%;",
+        ] {
+            assert!(validate_html(&cell.replace("STYLE", bad)).is_err(), "{bad}");
+        }
+        for bad in [
+            r#"<table border="1"><tbody><tr><td>字</td></tr></tbody></table>"#,
+            r#"<table cellpadding="99"><tbody><tr><td>字</td></tr></tbody></table>"#,
+            r#"<table style="width: 2001px;"><tbody><tr><td>字</td></tr></tbody></table>"#,
+            r#"<table style="width: 1501pt;"><tbody><tr><td>字</td></tr></tbody></table>"#,
+            r#"<table style="position: fixed;"><tbody><tr><td>字</td></tr></tbody></table>"#,
+            r#"<p style="margin: 10px;">字</p>"#,
+            r#"<p style="background: url(https://example.invalid/x);">字</p>"#,
+            r#"<span style="font-size: 0.5pt;">字</span>"#,
+        ] {
+            assert!(validate_html(bad).is_err(), "{bad}");
+        }
+    }
 }
 
 struct ScannedImage {
@@ -313,24 +364,76 @@ fn allowed_color(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
 }
 
-fn allowed_style(style: &str) -> bool {
+fn allowed_style(tag: &str, style: &str) -> bool {
     style.split_terminator(';').all(|declaration| {
         let Some((name, value)) = declaration.split_once(':') else {
             return false;
         };
         let value = value.trim();
-        match name.trim() {
-            "text-align" => matches!(value, "left" | "center" | "right"),
-            "color" | "background-color" => allowed_color(value),
-            "font-size" => value
+        match (tag, name.trim()) {
+            ("p" | "span", "text-align") => matches!(value, "left" | "center" | "right"),
+            ("p" | "span", "color" | "background-color") => allowed_color(value),
+            ("p" | "span", "font-size") => value
                 .strip_suffix("pt")
                 .and_then(|pt| pt.parse::<f32>().ok())
-                .is_some_and(|size| (4.0..=200.0).contains(&size)),
-            "font-family" => value
+                .is_some_and(|size| (1.0..=200.0).contains(&size)),
+            ("p" | "span", "font-family") => value
                 .chars()
                 .all(|c| c.is_alphanumeric() || " -_',.".contains(c)),
+            ("p", "margin") => value == "0",
+            ("table" | "td", "width") => allowed_width(value),
+            ("td", "padding") => allowed_padding(value),
+            ("td", "vertical-align") => matches!(value, "top" | "middle" | "bottom"),
             _ => false,
         }
+    })
+}
+
+fn is_decimal_bytes(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn allowed_width(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let (num, unit) = if let Some(n) = lower.strip_suffix("px") {
+        (n, "px")
+    } else if let Some(n) = lower.strip_suffix("pt") {
+        (n, "pt")
+    } else if let Some(n) = lower.strip_suffix('%') {
+        (n, "%")
+    } else {
+        return false;
+    };
+    if !is_decimal_bytes(num) {
+        return false;
+    }
+    let Ok(n) = num.parse::<f32>() else {
+        return false;
+    };
+    if !n.is_finite() {
+        return false;
+    }
+    match unit {
+        "px" => (1.0..=2000.0).contains(&n),
+        "pt" => (1.0..=1500.0).contains(&n),
+        _ => (1.0..=100.0).contains(&n),
+    }
+}
+
+fn allowed_padding(value: &str) -> bool {
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 4 {
+        return false;
+    }
+    tokens.iter().all(|token| {
+        let Some(num) = token.strip_suffix("pt") else {
+            return false;
+        };
+        is_decimal_bytes(num)
+            && num
+                .parse::<f32>()
+                .ok()
+                .is_some_and(|n| n.is_finite() && (0.0..=72.0).contains(&n))
     })
 }
 
@@ -338,7 +441,9 @@ fn validate_attribute(tag: &str, attr: &str, value: Option<&str>) -> Result<(), 
     let value = value.ok_or("签名属性缺少值")?;
     let valid = match (tag, attr) {
         ("a", "href") => allowed_href(value),
-        ("p" | "span", "style") => allowed_style(value),
+        ("p" | "span" | "table" | "td", "style") => allowed_style(tag, value),
+        ("table", "border") => value == "0",
+        ("table", "cellpadding") => value.parse::<u32>().is_ok_and(|n| n <= 50),
         ("span", "data-missing-image") => value == "1",
         ("ol", "start") => value.parse::<u32>().is_ok(),
         ("img", "alt") => !value.contains(['<', '>']),
@@ -570,4 +675,21 @@ pub(crate) fn prepare_outgoing(
     html.push_str(&rewritten);
     html.push_str(suffix);
     Ok(Some(PreparedSignature { html, images }))
+}
+
+#[test]
+fn signature_preparation_keeps_the_body_table_before_the_signature_and_quote() {
+    let table = concat!(
+        r#"<table border="0" cellpadding="0" style="width: 375pt;"><tbody><tr>"#,
+        r#"<td style="padding: 9pt 9pt 9pt 9pt; vertical-align: top;">"#,
+        r#"<table border="0"><tbody><tr><td><p style="margin: 0; font-size: 8.5pt;">"#,
+        "示例声明</p></td></tr></tbody></table></td></tr></tbody></table>"
+    );
+    let automatic = table.replace("示例声明", "自动署名");
+    let marked = wrap("layout", &automatic);
+    let request = format!("<p>前文</p>{table}<p>后文</p>{marked}<blockquote>引用</blockquote>");
+    let prepared = prepare_outgoing(Some("layout"), &request).unwrap().unwrap();
+    assert_eq!(prepared.html, format!("<p>前文</p>{table}<p>后文</p>{automatic}<blockquote>引用</blockquote>"));
+    assert!(prepared.images.is_empty());
+    assert!(prepare_outgoing(Some("layout"), table).unwrap().is_none());
 }

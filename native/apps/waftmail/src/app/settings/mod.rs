@@ -750,6 +750,15 @@ impl WaftApp {
     pub(super) fn settings_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
         match demo.strip_prefix("settings-") {
             Some("e2e") => self.run_settings_e2e(window, cx),
+            #[cfg(feature = "e2e-drivers")]
+            Some("html-table") if self.mailbox.core.is_none() => {
+                self.open_settings(Some("compose"), window, cx);
+                cx.defer_in(window, |app, window, cx| {
+                    if let Some(editor) = app.signature_editor(signature::Place::Compose) {
+                        editor.update(cx, |e, cx| e.paste_html_source(crate::signature::OFFICE_DEMO, window, cx));
+                    }
+                });
+            }
             Some("prefs-e2e") => self.run_prefs_e2e(window, cx),
             Some(rest) if rest.starts_with("prefs-e2e-check:") => self.run_prefs_check(rest["prefs-e2e-check:".len()..].to_owned(), window, cx),
             // Agent 访问 has no tab of its own (`normalizeTab` opens 通用 for it): its item is

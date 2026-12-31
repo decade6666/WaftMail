@@ -121,6 +121,7 @@ fn serialize_node(node: &Node, out: &mut String) {
         NodeType::Text => escape_text(node.text_str(), out),
         NodeType::HardBreak => out.push_str("<br>"),
         NodeType::HorizontalRule => out.push_str("<hr>"),
+        NodeType::FormattedBlock => out.push_str(node.attrs().block_html.as_deref().unwrap_or("")),
         NodeType::Paragraph => {
             open_tag("p", &align_attr(node), out);
             serialize_fragment_into(node.content(), out);
@@ -241,6 +242,12 @@ pub fn text_between(doc: &Node, from: usize, to: usize, block_separator: &str) -
         if node.node_type() == NodeType::HardBreak {
             if parent.is_some() {
                 text.push('\n');
+            }
+            return false;
+        }
+        if node.node_type() == NodeType::FormattedBlock {
+            if parent.is_some() {
+                text.push_str(node.attrs().block_text.as_deref().unwrap_or(""));
             }
             return false;
         }

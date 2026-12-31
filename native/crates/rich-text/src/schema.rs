@@ -18,9 +18,11 @@ pub enum NodeType {
     ListItem,
     OrderedList,
     Text,
+    /// An atomic host-sanitized formatted block (see `crate::block`).
+    FormattedBlock,
 }
 
-pub const ALL_NODE_TYPES: [NodeType; 11] = [
+pub const ALL_NODE_TYPES: [NodeType; 12] = [
     NodeType::Paragraph,
     NodeType::Blockquote,
     NodeType::BulletList,
@@ -32,10 +34,11 @@ pub const ALL_NODE_TYPES: [NodeType; 11] = [
     NodeType::ListItem,
     NodeType::OrderedList,
     NodeType::Text,
+    NodeType::FormattedBlock,
 ];
 
 /// Members of the `block` group, in schema order.
-pub const BLOCK_TYPES: [NodeType; 7] = [
+pub const BLOCK_TYPES: [NodeType; 8] = [
     NodeType::Paragraph,
     NodeType::Blockquote,
     NodeType::BulletList,
@@ -43,6 +46,7 @@ pub const BLOCK_TYPES: [NodeType; 7] = [
     NodeType::Heading,
     NodeType::HorizontalRule,
     NodeType::OrderedList,
+    NodeType::FormattedBlock,
 ];
 
 const INLINE_TYPES: [NodeType; 2] = [NodeType::HardBreak, NodeType::Text];
@@ -219,11 +223,13 @@ impl NodeType {
             NodeType::ListItem => "listItem",
             NodeType::OrderedList => "orderedList",
             NodeType::Text => "text",
+            NodeType::FormattedBlock => "formattedBlock",
         }
     }
 
     pub fn from_name(name: &str) -> Option<NodeType> {
-        ALL_NODE_TYPES.iter().copied().find(|t| t.name() == name)
+        // Formatted blocks only come from the host importer, never from clipboard context.
+        ALL_NODE_TYPES.iter().copied().find(|t| *t != NodeType::FormattedBlock && t.name() == name)
     }
 
     pub fn content_match(self) -> ContentMatch {
@@ -233,7 +239,7 @@ impl NodeType {
             NodeType::CodeBlock => Expr::TextStar,
             NodeType::BulletList | NodeType::OrderedList => Expr::ListItemPlus,
             NodeType::ListItem => Expr::ParagraphBlockStar,
-            NodeType::HardBreak | NodeType::HorizontalRule | NodeType::Text => Expr::Empty,
+            NodeType::HardBreak | NodeType::HorizontalRule | NodeType::Text | NodeType::FormattedBlock => Expr::Empty,
         };
         ContentMatch { expr, state: 0 }
     }

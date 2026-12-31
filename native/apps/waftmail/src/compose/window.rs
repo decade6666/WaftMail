@@ -11,6 +11,7 @@
 mod ai;
 mod attachments;
 mod demo;
+mod formatted_block;
 mod saving;
 mod sending;
 mod slash;
@@ -127,6 +128,7 @@ pub struct ComposeWindow {
     show_bcc: bool,
     subject: Entity<TextInput>,
     editor: Entity<RichTextEditor>,
+    block_editor: Option<formatted_block::BlockEditor>,
     quote: Option<QuotedReply>,
     quote_nodes: Vec<QuoteNode>,
     quote_expanded: bool,
@@ -284,7 +286,9 @@ impl ComposeWindow {
         let body_scroll = ScrollHandle::new();
         let placeholder = ui_text(lang, "输入正文，或输入 / 唤出命令…（支持 {0} 发送）", &[SEND_SHORTCUT]);
         let editor = cx.new(|cx| {
-            let mut editor = RichTextEditor::new(&editor_html, placeholder, window, cx);
+            let mut editor = RichTextEditor::new_with_blocks(
+                &editor_html, placeholder, formatted_block::import_table, crate::signature::layout_html_block, window, cx,
+            );
             editor.set_theme(Some(if dark { EditorTheme::dark() } else { EditorTheme::light() }), cx);
             editor.set_min_height(px(if quote.is_some() { 140. } else { 240. }), cx);
             editor.set_scroll_handle(Some(body_scroll.clone()));
@@ -367,6 +371,7 @@ impl ComposeWindow {
             fields,
             subject,
             editor,
+            block_editor: None,
             quote,
             quote_nodes,
             quote_expanded: false,
@@ -434,6 +439,9 @@ impl ComposeWindow {
         self.dark = dark;
         let t = self.theme();
         self.editor.update(cx, |e, cx| e.set_theme(Some(if dark { EditorTheme::dark() } else { EditorTheme::light() }), cx));
+        if let Some(block) = &self.block_editor {
+            block.editor.update(cx, |e, cx| e.set_theme(Some(if dark { EditorTheme::dark() } else { EditorTheme::light() }), cx));
+        }
         if let Some(preview) = &self.signature_preview {
             let theme = Some(if dark { EditorTheme::dark() } else { EditorTheme::light() });
             preview.update(cx, |p, cx| p.set_theme(theme, cx));
@@ -877,6 +885,8 @@ impl ComposeWindow {
                 self.slash_close(cx);
                 cx.notify();
             }
+            RichTextEvent::EditBlock => self.open_block_editor(window, cx),
+            RichTextEvent::PasteRejected => self.html_error(cx),
             RichTextEvent::Send => self.send(window, cx),
             RichTextEvent::PastedFiles(files) => self.attach_pasted(files.clone(), cx),
             RichTextEvent::SecondaryClick(click) => self.editor_menu(click.clone(), window, cx),
@@ -926,6 +936,11 @@ impl ComposeWindow {
                 Command::Cut => editor.cut_selection(window, cx),
                 Command::Copy => editor.copy_selection(cx),
                 Command::Paste => editor.paste_clipboard(window, cx),
+                Command::PasteHtmlSource => {
+                    if let Some(html) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        editor.paste_html_source(&html, window, cx);
+                    }
+                }
                 Command::PasteAsPlainText => editor.paste_clipboard_as_plain_text(window, cx),
                 Command::Undo => _ = editor.update_editor(window, cx, |e| e.undo()),
                 Command::Redo => _ = editor.update_editor(window, cx, |e| e.redo()),
@@ -1025,6 +1040,13 @@ impl ComposeWindow {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let m = ks.modifiers;
+        if let Some(block) = &self.block_editor {
+            if ks.key == "escape" && !block.editor.read(cx).is_composing() {
+                cx.stop_propagation();
+                self.finish_block(false, window, cx);
+            }
+            return;
+        }
         if (m.platform || m.control) && ks.key == "enter" && !self.editor.read(cx).is_focused(window) {
             // Input methods may use the same key to commit a candidate in the subject or
             // an address field. Keep this guard in the window so the field stays editable.
@@ -2025,6 +2047,7 @@ impl ComposeWindow {
             .children(confirm)
             .children(ai_menu)
             .children(slash)
+            .children(self.render_block_editor(window, cx))
             // Last: the `title`s drawn this frame to the system's tool tips (app/title_tip.rs).
             .child(crate::app::title_tip::apply())
     }

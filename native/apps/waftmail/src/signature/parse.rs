@@ -5,14 +5,15 @@ use waftmail_rich_text::html::css::{normalize_color, parse_css_number, StyleDecl
 use waftmail_rich_text::html::dom::{parse_body_raw, Dom, NodeId};
 
 use super::{
-    Align, Block, Image, ImageMime, ImageSource, ImageValidator, Inline, List, Paragraph, SignatureDocument, Table, TableCell,
-    TextStyle, MAX_HTML_BYTES, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_NESTING, MAX_TOTAL_IMAGE_BYTES,
+    Align, Block, CellPadding, Image, ImageMime, ImageSource, ImageValidator, Inline, List, Paragraph, ParagraphProps,
+    SignatureDocument, Table, TableCell, TextStyle, VerticalAlign, Width, MAX_HTML_BYTES, MAX_IMAGES, MAX_IMAGE_BYTES,
+    MAX_NESTING, MAX_TOTAL_IMAGE_BYTES,
 };
 
 const IGNORED_TAGS: &[&str] = &[
     "script", "style", "head", "title", "noscript", "template", "iframe", "frame", "frameset", "object", "embed", "applet",
     "svg", "math", "meta", "link", "base", "form", "input", "button", "textarea", "select", "option", "video", "audio",
-    "source", "track", "canvas", "dialog", "portal",
+    "source", "track", "canvas", "dialog", "portal", "o:p",
 ];
 
 const BLOCK_TAGS: &[&str] = &[
@@ -39,14 +40,26 @@ fn nesting_error() -> String {
     format!("签名 HTML 嵌套超过 {MAX_NESTING} 层上限")
 }
 
-fn empty_paragraph(align: Align) -> Block {
-    Block::Paragraph(Paragraph { align, inlines: Vec::new() })
+fn is_paragraph_tag(tag: &str) -> bool {
+    matches!(tag, "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "li" | "dt" | "dd")
+}
+
+fn make_paragraph(align: Align, mut inlines: Vec<Inline>, props: &ParagraphProps) -> Paragraph {
+    if *props != ParagraphProps::default() {
+        inlines.insert(0, Inline::ParagraphProps(props.clone()));
+    }
+    Paragraph { align, inlines }
+}
+
+fn empty_paragraph(ctx: &Ctx) -> Block {
+    Block::Paragraph(make_paragraph(ctx.align, Vec::new(), &ctx.props))
 }
 
 #[derive(Clone, Default)]
 struct Ctx {
     style: TextStyle,
     align: Align,
+    props: ParagraphProps,
 }
 
 impl Ctx {
@@ -75,9 +88,39 @@ impl Ctx {
             if let Some(align) = parse_align(decl.get("text-align")) {
                 ctx.align = align;
             }
+            if is_paragraph_tag(&tag) {
+                ctx.props.font_size_pt = ctx.style.font_size_pt;
+                if is_zero_margin(decl.get("margin")) {
+                    ctx.props.margin_zero = true;
+                }
+                let bg = if !decl.get("background-color").is_empty() {
+                    decl.get("background-color")
+                } else {
+                    decl.get("background")
+                };
+                if !bg.is_empty() {
+                    ctx.props.background = normalize_color(bg).filter(|v| !is_clear_color_keyword(v));
+                }
+            }
+        } else if is_paragraph_tag(&tag) {
+            ctx.props.font_size_pt = ctx.style.font_size_pt;
         }
         ctx
     }
+}
+
+fn is_zero_length(raw: &str) -> bool {
+    let v = raw.trim().to_ascii_lowercase();
+    if v == "0" {
+        return true;
+    }
+    let num = ["px", "pt", "cm", "mm", "in"].iter().find_map(|unit| v.strip_suffix(*unit));
+    num.and_then(parse_css_number).is_some_and(|n| n == 0.0)
+}
+
+fn is_zero_margin(raw: &str) -> bool {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    !tokens.is_empty() && tokens.len() <= 4 && tokens.iter().all(|token| is_zero_length(token))
 }
 
 fn parse_align(value: &str) -> Option<Align> {
@@ -140,6 +183,8 @@ fn apply_style_decl(style: &mut TextStyle, decl: &StyleDecl) {
     let bg = decl.get("background-color");
     if !bg.is_empty() {
         style.background = normalize_color(bg).filter(|v| !is_clear_color_keyword(v));
+    } else if !decl.get("background").is_empty() {
+        style.background = normalize_color(decl.get("background")).filter(|v| !is_clear_color_keyword(v));
     }
     if let Some(size) = parse_font_size(decl.get("font-size")) {
         style.font_size_pt = Some(size);
@@ -172,7 +217,7 @@ pub(super) fn parse_font_size(raw: &str) -> Option<f32> {
     };
     let n = parse_css_number(num)?;
     let pt = if px { n * 0.75 } else { n };
-    if !(4.0..=200.0).contains(&pt) {
+    if !(1.0..=200.0).contains(&pt) {
         return None;
     }
     Some(((pt * 100.0).round() / 100.0) as f32)
@@ -328,10 +373,10 @@ impl Flow {
         self.last_space = false;
     }
 
-    fn flush(&mut self, blocks: &mut Vec<Block>, align: Align) {
+    fn flush(&mut self, blocks: &mut Vec<Block>, ctx: &Ctx) {
         self.trim_trailing_space();
         if !self.pending.is_empty() {
-            blocks.push(Block::Paragraph(Paragraph { align, inlines: std::mem::take(&mut self.pending) }));
+            blocks.push(Block::Paragraph(make_paragraph(ctx.align, std::mem::take(&mut self.pending), &ctx.props)));
         }
         self.at_line_start = true;
         self.last_space = false;
@@ -385,26 +430,26 @@ impl<'d, 'v> Parser<'d, 'v> {
                 }
                 "hr" => {}
                 "table" => {
-                    state.flush(blocks, ctx.align);
+                    state.flush(blocks, ctx);
                     let table_ctx = ctx.for_element(self.dom, child);
                     if let Some(table) = self.table(child, &table_ctx, child_depth)? {
                         blocks.push(Block::Table(table));
                     }
                 }
                 "ul" | "ol" => {
-                    state.flush(blocks, ctx.align);
+                    state.flush(blocks, ctx);
                     let list_ctx = ctx.for_element(self.dom, child);
                     let list = self.list(child, &list_ctx, child_depth, tag == "ol")?;
                     blocks.push(Block::List(list));
                 }
                 _ if is_block_tag(&tag) => {
-                    state.flush(blocks, ctx.align);
+                    state.flush(blocks, ctx);
                     let before = blocks.len();
                     let child_ctx = ctx.for_element(self.dom, child);
                     self.flow(child, &child_ctx, child_depth, state, blocks)?;
-                    state.flush(blocks, child_ctx.align);
+                    state.flush(blocks, &child_ctx);
                     if blocks.len() == before {
-                        blocks.push(empty_paragraph(child_ctx.align));
+                        blocks.push(empty_paragraph(&child_ctx));
                     }
                 }
                 _ => {
@@ -439,9 +484,9 @@ impl<'d, 'v> Parser<'d, 'v> {
             let mut state = Flow::new();
             let mut blocks = Vec::new();
             self.flow(child, &item_ctx, item_depth, &mut state, &mut blocks)?;
-            state.flush(&mut blocks, item_ctx.align);
+            state.flush(&mut blocks, &item_ctx);
             if blocks.is_empty() {
-                blocks.push(empty_paragraph(item_ctx.align));
+                blocks.push(empty_paragraph(&item_ctx));
             }
             items.push(blocks);
         }
@@ -452,10 +497,16 @@ impl<'d, 'v> Parser<'d, 'v> {
         let mut rows = Vec::new();
         self.collect_rows(id, ctx, depth, &mut rows)?;
         if rows.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Table { rows }))
+            return Ok(None);
         }
+        let borderless = self.dom.attr(id, "border").is_some_and(|v| v.trim() == "0");
+        let cell_padding = self
+            .dom
+            .attr(id, "cellpadding")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| *n <= 50);
+        let width = table_width(self.dom, id);
+        Ok(Some(Table { rows, width, borderless, cell_padding }))
     }
 
     fn collect_rows(&mut self, parent: NodeId, ctx: &Ctx, depth: usize, rows: &mut Vec<Vec<TableCell>>) -> Result<(), String> {
@@ -496,14 +547,15 @@ impl<'d, 'v> Parser<'d, 'v> {
             if tag == "th" {
                 cell_ctx.style.bold = true;
             }
+            let (padding, vertical_align, width) = cell_props(self.dom, child);
             let mut state = Flow::new();
             let mut blocks = Vec::new();
             self.flow(child, &cell_ctx, child_depth, &mut state, &mut blocks)?;
-            state.flush(&mut blocks, cell_ctx.align);
+            state.flush(&mut blocks, &cell_ctx);
             if blocks.is_empty() {
-                blocks.push(empty_paragraph(cell_ctx.align));
+                blocks.push(empty_paragraph(&cell_ctx));
             }
-            cells.push(TableCell { blocks });
+            cells.push(TableCell { blocks, padding, vertical_align, width });
         }
         Ok(cells)
     }
@@ -591,6 +643,118 @@ fn parse_dimension(raw: &str) -> Option<u32> {
     num.parse::<u32>().ok().filter(|n| (1..=10_000).contains(n))
 }
 
+fn table_width(dom: &Dom, id: NodeId) -> Option<Width> {
+    if let Some(style) = dom.attr(id, "style") {
+        let decl = StyleDecl::parse(style);
+        if let Some(width) = parse_width(decl.get("width"), false) {
+            return Some(width);
+        }
+    }
+    dom.attr(id, "width").and_then(|value| parse_width(value, true))
+}
+
+fn parse_width(raw: &str, allow_bare_px: bool) -> Option<Width> {
+    let v = raw.trim().to_ascii_lowercase();
+    let (num, unit) = if let Some(n) = v.strip_suffix('%') {
+        (n, "%")
+    } else if let Some(n) = v.strip_suffix("pt") {
+        (n, "pt")
+    } else if let Some(n) = v.strip_suffix("px") {
+        (n, "px")
+    } else if allow_bare_px {
+        (v.as_str(), "px")
+    } else {
+        return None;
+    };
+    let n = parse_css_number(num)?;
+    if !n.is_finite() {
+        return None;
+    }
+    let n = ((n * 100.0).round() / 100.0) as f32;
+    let width = match unit {
+        "%" if (1.0..=100.0).contains(&n) => Width::Percent(n),
+        "pt" if (1.0..=1500.0).contains(&n) => Width::Pt(n),
+        "px" if (1.0..=2000.0).contains(&n) => Width::Px(n),
+        _ => return None,
+    };
+    Some(width)
+}
+
+fn parse_vertical_align(raw: &str) -> Option<VerticalAlign> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "top" => Some(VerticalAlign::Top),
+        "middle" => Some(VerticalAlign::Middle),
+        "bottom" => Some(VerticalAlign::Bottom),
+        _ => None,
+    }
+}
+
+fn length_to_pt(raw: &str) -> Option<f32> {
+    let v = raw.trim().to_ascii_lowercase();
+    let (num, factor) = if v == "0" {
+        ("0", 1.0)
+    } else if let Some(n) = v.strip_suffix("pt") {
+        (n, 1.0)
+    } else if let Some(n) = v.strip_suffix("px") {
+        (n, 0.75)
+    } else if let Some(n) = v.strip_suffix("cm") {
+        (n, 72.0 / 2.54)
+    } else if let Some(n) = v.strip_suffix("mm") {
+        (n, 72.0 / 25.4)
+    } else if let Some(n) = v.strip_suffix("in") {
+        (n, 72.0)
+    } else {
+        return None;
+    };
+    let n = parse_css_number(num)?;
+    if !n.is_finite() {
+        return None;
+    }
+    let pt = n * factor;
+    if !(0.0..=72.0).contains(&pt) {
+        return None;
+    }
+    Some(((pt * 100.0).round() / 100.0) as f32)
+}
+
+fn parse_padding(raw: &str) -> Option<CellPadding> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 4 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(4);
+    for token in &tokens {
+        values.push(length_to_pt(token)?);
+    }
+    let (top, right, bottom, left) = match values.as_slice() {
+        [a] => (*a, *a, *a, *a),
+        [a, b] => (*a, *b, *a, *b),
+        [a, b, c] => (*a, *b, *c, *b),
+        [a, b, c, d] => (*a, *b, *c, *d),
+        _ => return None,
+    };
+    Some(CellPadding { top, right, bottom, left })
+}
+
+fn cell_props(dom: &Dom, id: NodeId) -> (Option<CellPadding>, Option<VerticalAlign>, Option<Width>) {
+    let mut padding = None;
+    let mut vertical_align = None;
+    let mut width = None;
+    if let Some(style) = dom.attr(id, "style") {
+        let decl = StyleDecl::parse(style);
+        padding = parse_padding(decl.get("padding"));
+        vertical_align = parse_vertical_align(decl.get("vertical-align"));
+        width = parse_width(decl.get("width"), false);
+    }
+    if vertical_align.is_none() {
+        vertical_align = dom.attr(id, "valign").and_then(parse_vertical_align);
+    }
+    if width.is_none() {
+        width = dom.attr(id, "width").and_then(|value| parse_width(value, true));
+    }
+    (padding, vertical_align, width)
+}
+
 pub(super) fn parse_html(html: &str, validate_image: ImageValidator<'_>) -> Result<SignatureDocument, String> {
     if html.len() > MAX_HTML_BYTES {
         return Err(format!("签名 HTML 超过 {} MiB 上限", MAX_HTML_BYTES / (1024 * 1024)));
@@ -601,6 +765,6 @@ pub(super) fn parse_html(html: &str, validate_image: ImageValidator<'_>) -> Resu
     let mut blocks = Vec::new();
     let ctx = Ctx::default();
     parser.flow(body, &ctx, 0, &mut state, &mut blocks)?;
-    state.flush(&mut blocks, ctx.align);
+    state.flush(&mut blocks, &ctx);
     Ok(SignatureDocument { blocks })
 }

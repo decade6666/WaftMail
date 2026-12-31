@@ -131,10 +131,11 @@ pub enum Command {
     InsertZwnj,
     /// WebKit's Copy Link with Highlight, disabled where the app shows it.
     CopyLinkWithHighlight,
+    PasteHtmlSource,
 }
 
 impl Command {
-    const ALL: [Command; 56] = [
+    const ALL: [Command; 57] = [
         Command::LookUp,
         Command::Translate,
         Command::SearchWeb,
@@ -191,6 +192,7 @@ impl Command {
         Command::InsertZwj,
         Command::InsertZwnj,
         Command::CopyLinkWithHighlight,
+        Command::PasteHtmlSource,
     ];
 
     pub fn from_tag(tag: i32) -> Option<Command> {
@@ -1005,6 +1007,28 @@ pub fn open<V: 'static>(
     }
 }
 
+// Do not reinterpret text automatically. Only offer the extra command when the
+// plain clipboard flavour could be HTML source, even if it also carries syntax highlighting.
+fn windows_paste_entries(target: &Target, state: &EditState, text: Option<&str>, has_html: bool) -> Vec<Entry> {
+    let mut entries = webview2_entries(target, state);
+    if target.kind != FieldKind::Rich {
+        return entries;
+    }
+    if has_html {
+        for entry in &mut entries {
+            if let Entry::Item { command: Command::Paste, enabled, .. } = entry {
+                *enabled = true;
+            }
+        }
+    }
+    if text.is_some_and(|s| s.split_once('<').is_some_and(|(_, rest)| rest.contains('>'))) {
+        let title = if state.chinese { "粘贴 HTML 源码" } else { "Paste HTML source" };
+        let at = entries.iter().position(|e| matches!(e, Entry::Item { command: Command::SelectAll, .. })).unwrap_or(entries.len());
+        entries.insert(at, item(title, Command::PasteHtmlSource, true, false));
+    }
+    entries
+}
+
 /// WebView2's or WebKitGTK's menu.
 fn open_elsewhere<V: 'static>(
     request: Request,
@@ -1013,10 +1037,14 @@ fn open_elsewhere<V: 'static>(
     apply: impl FnOnce(&mut V, Choice, &mut gpui::Window, &mut gpui::Context<V>) + 'static,
 ) {
     let target = Target { text: &request.text, selected: request.selected.clone(), kind: request.kind };
-    let can_paste = cx.read_from_clipboard().and_then(|item| item.text()).is_some_and(|text| !text.is_empty());
+    let text = cx.read_from_clipboard().and_then(|item| item.text()).filter(|s| !s.is_empty());
+    let can_paste = text.is_some();
     let state = EditState { can_undo: request.can_undo, can_redo: request.can_redo, can_paste, chinese: engine::chinese() };
     let entries = match engine() {
-        Engine::WebView2 => webview2_entries(&target, &state),
+        Engine::WebView2 => {
+            let html = target.kind == FieldKind::Rich && waftmail_rich_text::view::clipboard_has_html();
+            windows_paste_entries(&target, &state, text.as_deref(), html)
+        }
         _ => gtk_entries(&target, &state, request.marks),
     };
     // The e2e runs choose without showing the menu.
@@ -1512,6 +1540,23 @@ Paragraph Direction
 
     fn plain(text: &str, selected: Range<usize>, kind: FieldKind) -> Target<'_> {
         Target { text, selected, kind }
+    }
+
+    #[test]
+    fn windows_html_paste_is_only_offered_in_rich_fields_and_only_source_is_interpreted_explicitly() {
+        let state = EditState { chinese: true, ..EditState::default() };
+        let rich = plain("", 0..0, FieldKind::Rich);
+        let html_only = windows_paste_entries(&rich, &state, None, true);
+        assert!(describe(&html_only).contains("粘贴(&P)\tCtrl+V\n"));
+        assert!(describe(&html_only).contains("粘贴为纯文本\tCtrl+Shift+V [disabled]"));
+        let source = "<div><b>样例</b></div>";
+        let items = windows_paste_entries(&rich, &state, Some(source), true);
+        assert_eq!(command_at(&items, "粘贴 HTML 源码"), Some(Command::PasteHtmlSource));
+        for kind in [FieldKind::Text, FieldKind::Password, FieldKind::ReadOnly] {
+            let items = windows_paste_entries(&plain("", 0..0, kind), &state, Some(source), true);
+            assert!(!describe(&items).contains("HTML"));
+        }
+        assert_eq!(windows_paste_entries(&rich, &state, Some("hello"), false).len(), 10);
     }
 
     // Chromium's `RenderViewContextMenu` for an editable target on Windows (WebView2 is built on

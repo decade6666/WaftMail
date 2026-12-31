@@ -5,6 +5,8 @@
 //! (schema, HTML import/export, editing commands, input rules, history). The `view` feature
 //! adds the GPUI [`RichTextEditor`] entity.
 
+pub mod block;
+pub mod cf_html;
 pub mod clipboard;
 pub mod commands;
 pub mod editor;
@@ -20,10 +22,13 @@ pub mod words;
 #[cfg(feature = "view")]
 pub mod view;
 
-pub use editor::{Editor, Format, KeyEvent, KeyOutcome};
+pub use block::BlockImporter;
+pub use editor::{Editor, Format, KeyEvent, KeyOutcome, PasteOutcome};
 pub use html::{parse_html, to_html, to_text};
 pub use model::{Fragment, Mark, Node, Slice};
 pub use schema::{MarkType, NodeType};
 pub use state::Selection;
 #[cfg(feature = "view")]
-pub use view::{paste_parts, EditorTheme, PastedFile, RichTextEditor, RichTextEvent, SecondaryClick, SpellPainter, SpellRun};
+pub use view::{
+    paste_parts, BlockPainter, EditorTheme, PastedFile, RichTextEditor, RichTextEvent, SecondaryClick, SpellPainter, SpellRun,
+};

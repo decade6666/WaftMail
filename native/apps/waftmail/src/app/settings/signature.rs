@@ -358,6 +358,7 @@ pub(crate) enum MenuAction {
     Copy,
     Paste,
     PastePlain,
+    PasteHtmlSource,
     SelectAll,
     Undo,
     Redo,
@@ -376,6 +377,7 @@ pub(crate) fn context_menu_action(choice: &crate::text_menu::Choice) -> Option<M
         Command::Copy => MenuAction::Copy,
         Command::Paste => MenuAction::Paste,
         Command::PasteAsPlainText => MenuAction::PastePlain,
+        Command::PasteHtmlSource => MenuAction::PasteHtmlSource,
         Command::SelectAll => MenuAction::SelectAll,
         Command::Undo => MenuAction::Undo,
         Command::Redo => MenuAction::Redo,
@@ -587,7 +589,7 @@ impl WaftApp {
         }
     }
 
-    fn signature_editor(&self, place: Place) -> Option<Entity<SignatureEditor>> {
+    pub(super) fn signature_editor(&self, place: Place) -> Option<Entity<SignatureEditor>> {
         self.signature_control(place).map(|control| control.editor.clone())
     }
 
@@ -981,8 +983,11 @@ impl WaftApp {
                     let _ = editor.paste_clipboard(window, cx);
                 }
                 MenuAction::PastePlain => {
+                    editor.paste_clipboard_plain(window, cx);
+                }
+                MenuAction::PasteHtmlSource => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        editor.paste_plain(&text, window, cx);
+                        editor.paste_html_source(&text, window, cx);
                     }
                 }
                 MenuAction::SelectAll => editor.select_all(window, cx),

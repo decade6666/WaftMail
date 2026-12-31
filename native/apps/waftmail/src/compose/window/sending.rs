@@ -93,7 +93,7 @@ impl ComposeWindow {
 
     /// `handleSend`.
     pub(super) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.submitting || self.checking || self.reading_files > 0 || self.confirm.is_some() {
+        if self.submitting || self.checking || self.reading_files > 0 || self.confirm.is_some() || self.block_editor.is_some() {
             return;
         }
         let lang = self.lang();

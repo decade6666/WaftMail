@@ -74,6 +74,10 @@ impl ComposeWindow {
         if self.closing {
             return true;
         }
+        if self.block_editor.is_some() {
+            self.block_warning("请先应用或取消表格编辑。", cx);
+            return false;
+        }
         if self.reading_files > 0 {
             let text = self.lang().t("附件正在读取，请稍后关闭窗口");
             self.toast(ToastKind::Info, text, cx);

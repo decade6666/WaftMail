@@ -112,15 +112,23 @@ impl Element for EditorElement {
         // edges, as WebKit fills selection gaps.
         let selection_color = if focused { theme.selection } else { theme.selection_inactive };
         let (from, to) = (selection.from(&doc), selection.to(&doc));
-        match selection {
+        let selected_node = match &selection {
+            Selection::Node { pos } => Some(*pos),
+            _ => None,
+        };
+        match &selection {
             Selection::Node { pos } => {
                 for block in &layout.blocks {
-                    if let BlockBox::Rule(r) = block {
-                        if r.pos == pos {
+                    match block {
+                        BlockBox::Rule(r) if r.pos == *pos => {
                             let b = r.bounds;
                             let band = Bounds::new(point(b.origin.x, b.origin.y - px(2.)), size(b.size.width, px(5.)));
                             window.paint_quad(fill(Bounds::new(origin + band.origin, band.size), selection_color));
                         }
+                        BlockBox::Block(b) if b.pos == *pos => {
+                            window.paint_quad(fill(Bounds::new(origin + b.bounds.origin, b.bounds.size), selection_color));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -157,6 +165,25 @@ impl Element for EditorElement {
             match block {
                 BlockBox::Rule(r) => {
                     window.paint_quad(fill(Bounds::new(origin + r.bounds.origin, r.bounds.size), r.color));
+                }
+                BlockBox::Block(b) => {
+                    if visible(b.bounds.origin.y, b.bounds.origin.y + b.bounds.size.height) {
+                        (b.paint)(origin + b.bounds.origin, window, cx);
+                        if selected_node == Some(b.pos) {
+                            let rect = Bounds::new(origin + b.bounds.origin, b.bounds.size);
+                            let edge = px(2.);
+                            window.paint_quad(fill(Bounds::new(rect.origin, size(rect.size.width, edge)), selection_color));
+                            window.paint_quad(fill(
+                                Bounds::new(point(rect.origin.x, rect.origin.y + rect.size.height - edge), size(rect.size.width, edge)),
+                                selection_color,
+                            ));
+                            window.paint_quad(fill(Bounds::new(rect.origin, size(edge, rect.size.height)), selection_color));
+                            window.paint_quad(fill(
+                                Bounds::new(point(rect.origin.x + rect.size.width - edge, rect.origin.y), size(edge, rect.size.height)),
+                                selection_color,
+                            ));
+                        }
+                    }
                 }
                 BlockBox::Text(t) => {
                     if !visible(t.origin.y, t.origin.y + t.height) {

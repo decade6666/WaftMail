@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::clipboard::{parse_from_clipboard, serialize_for_clipboard, ClipboardData};
+use crate::clipboard::{parse_from_clipboard_blocks, serialize_for_clipboard, ClipboardData};
 use crate::commands::{self as cmds, AttrsArg};
-use crate::html::{parse_slice, to_html, to_text, ParseOptions};
+use crate::html::{parse_slice_checked, to_html, to_text, ParseOptions};
 use crate::model::{Fragment, LinkAttrs, Mark, Node, Slice};
 use crate::rules::{self, InputRule, PasteRule, INPUT_RULES};
 use crate::schema::{MarkType, NodeType};
@@ -48,6 +48,18 @@ pub enum Format {
 pub struct KeyOutcome {
     pub handled: bool,
     pub emulated: Option<&'static str>,
+}
+
+/// What a paste did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteOutcome {
+    /// The document or selection changed.
+    Applied,
+    /// Nothing to paste.
+    NotApplied,
+    /// Markup was refused (a table the host importer rejected, or nesting beyond the limit);
+    /// the document and selection are left untouched.
+    Rejected,
 }
 
 /// A key press, described like a DOM `KeyboardEvent` on macOS (US layout).
@@ -504,6 +516,8 @@ pub struct Editor {
     pasted_from_editor: bool,
     keymaps: Vec<Vec<(String, KeyCmd)>>,
     version: u64,
+    /// Opt-in host importer for outer `<table>` elements (atomic formatted blocks).
+    block_importer: Option<crate::block::BlockImporter>,
 }
 
 fn is_ws(c: char) -> bool {
@@ -514,7 +528,21 @@ fn is_ws(c: char) -> bool {
 impl Editor {
     /// An editor with `html` as content, like `new Editor({ content: html })`.
     pub fn new(html: &str) -> Editor {
-        let doc = crate::html::parse_html(html);
+        Self::from_document(crate::html::parse_html(html))
+    }
+
+    /// Load a draft directly into the initial state. A setContent transaction here would
+    /// allow Undo to erase the entire draft, or group the first edit with the initial load.
+    pub fn new_with_blocks(html: &str, importer: crate::block::BlockImporter) -> Editor {
+        let (mut dom, body) = crate::html::dom::parse_body(html);
+        let block_import = Some(crate::block::BlockImport { importer, reject_on_failure: false });
+        let options = ParseOptions { block_import, ..ParseOptions::default() };
+        let mut editor = Self::from_document(crate::html::parse::parse_document(&mut dom, body, options));
+        editor.set_block_importer(Some(importer));
+        editor
+    }
+
+    fn from_document(doc: Node) -> Editor {
         let trailing = doc.last_child().is_none_or(|n| n.node_type() != NodeType::Paragraph);
         Editor {
             state: EditorState::new(doc),
@@ -527,7 +555,14 @@ impl Editor {
             pasted_from_editor: false,
             keymaps: keymaps(),
             version: 0,
+            block_importer: None,
         }
+    }
+
+    /// Registers the host importer for atomic formatted blocks (paste, `setContent`, block
+    /// edits). Without one the editor parses tables exactly as before.
+    pub fn set_block_importer(&mut self, importer: Option<crate::block::BlockImporter>) {
+        self.block_importer = importer;
     }
 
     /// Uses a controllable clock (milliseconds) instead of the system clock.
@@ -952,13 +987,23 @@ impl Editor {
         }
     }
 
-    /// `editor.commands.setContent(html)`.
+    /// `editor.commands.setContent(html)`. With a block importer, outer tables become atomic
+    /// blocks and the text around them is parsed as usual; a rejected table keeps its ordinary
+    /// parsing, while markup nested too deeply leaves the document unchanged.
     pub fn set_html(&mut self, html: &str) {
+        let block_import = self.block_importer.map(|importer| crate::block::BlockImport { importer, reject_on_failure: false });
         let (mut dom, body) = crate::html::dom::parse_body(html);
-        let slice = parse_slice(&mut dom, body, ParseOptions::default());
+        if block_import.is_some() && !crate::block::dom_within_depth(&dom, body, crate::block::MAX_HTML_DEPTH) {
+            return;
+        }
+        let options = ParseOptions { block_import, ..ParseOptions::default() };
+        let Ok(slice) = parse_slice_checked(&mut dom, body, options) else { return };
         let mut tr = self.tr();
         let size = tr.doc.content().size();
         tr.replace_with(0, size, slice.content);
+        if crate::block::contains_block(tr.doc.content()) {
+            tr.meta.prevent_autolink = true;
+        }
         self.dispatch(tr);
     }
 
@@ -1755,39 +1800,68 @@ impl Editor {
     /// A paste from the system clipboard (a DOM `paste` event): HTML is preferred over plain
     /// text unless `plain` (Shift held). Returns whether anything was pasted.
     pub fn paste(&mut self, text: Option<&str>, html: Option<&str>, plain: bool) -> bool {
+        self.paste_with_outcome(text, html, plain) == PasteOutcome::Applied
+    }
+
+    /// [`Editor::paste`], distinguishing rejected markup from nothing to paste.
+    pub fn paste_with_outcome(&mut self, text: Option<&str>, html: Option<&str>, plain: bool) -> PasteOutcome {
         self.pasted_from_editor = html.is_some_and(|h| h.contains("data-pm-slice"));
         self.do_paste(text, html, plain)
     }
 
     /// `view.pasteHTML(html)` (as the reference harness calls it).
     pub fn paste_html(&mut self, html: &str) -> bool {
+        self.do_paste(None, Some(html), false) == PasteOutcome::Applied
+    }
+
+    /// Explicit "paste HTML source": the text is treated as HTML markup (tables through the
+    /// host importer), replacing the selection only when accepted.
+    pub fn paste_html_source(&mut self, html: &str) -> PasteOutcome {
+        if html.trim().is_empty() {
+            return PasteOutcome::NotApplied;
+        }
         self.do_paste(None, Some(html), false)
     }
 
     /// `view.pasteText(text)`.
     pub fn paste_text(&mut self, text: &str) -> bool {
-        self.do_paste(Some(text), None, true)
+        self.do_paste(Some(text), None, true) == PasteOutcome::Applied
     }
 
-    fn do_paste(&mut self, text: Option<&str>, html: Option<&str>, prefer_plain: bool) -> bool {
+    fn do_paste(&mut self, text: Option<&str>, html: Option<&str>, prefer_plain: bool) -> PasteOutcome {
         let doc = self.state.doc.clone();
         let rfrom = self.state.selection.rfrom(&doc);
-        let (slice, _) = parse_from_clipboard(text, html, prefer_plain, &rfrom);
+        let block_import = match (self.block_importer, html) {
+            (Some(importer), Some(h)) if !h.is_empty() => {
+                Some(crate::block::BlockImport { importer, reject_on_failure: true })
+            }
+            _ => None,
+        };
+        let (slice, _) = match parse_from_clipboard_blocks(text, html, prefer_plain, &rfrom, block_import) {
+            Ok(r) => r,
+            Err(_) => return PasteOutcome::Rejected,
+        };
+        // Empty/ignored HTML must never delete the selection. Keep URL-on-selection
+        // handling for ordinary text, not an atomic table that happens to contain a URL.
+        let Some(slice) = slice else { return PasteOutcome::NotApplied };
+        if block_import.is_some() && !prefer_plain && slice.content.size() == 0 {
+            return PasteOutcome::Rejected;
+        }
+        let has_block = crate::block::contains_block(&slice.content);
         // The Link extension's paste handler: a URL pasted over a selection links it.
-        if !self.state.selection.empty(&doc) {
-            let s = slice.clone().unwrap_or_default();
-            let text_content: String = s.content.nodes().iter().map(|n| n.text_content()).collect();
+        if !has_block && !self.state.selection.empty(&doc) {
+            let text_content: String = slice.content.nodes().iter().map(|n| n.text_content()).collect();
             if !text_content.is_empty() {
                 let link = crate::linkify::find(&text_content).into_iter().find(|l| l.value == text_content);
                 if let Some(l) = link {
                     if crate::linkify::should_auto_link(&l.value) {
                         let href = l.href.clone();
-                        return self.command(|tr, _, _| cmds::set_mark(tr, Mark::link(LinkAttrs::new(href))));
+                        let ok = self.command(|tr, _, _| cmds::set_mark(tr, Mark::link(LinkAttrs::new(href))));
+                        return if ok { PasteOutcome::Applied } else { PasteOutcome::NotApplied };
                     }
                 }
             }
         }
-        let Some(slice) = slice else { return false };
         let mut tr = self.tr();
         let single = if slice.open_start == 0 && slice.open_end == 0 && slice.content.child_count() == 1 { slice.content.first_child().cloned() } else { None };
         match single {
@@ -1795,6 +1869,38 @@ impl Editor {
             None => tr.replace_selection(slice),
         }
         tr.meta.paste = true;
+        if has_block {
+            tr.meta.close_history = true;
+            tr.meta.prevent_autolink = true;
+        }
+        self.dispatch(tr);
+        PasteOutcome::Applied
+    }
+
+    /// The canonical HTML of the selected formatted block (for the host's block editor).
+    pub fn selected_block_html(&self) -> Option<String> {
+        let doc = &self.state.doc;
+        let pos = crate::block::selected_block_pos(doc, &self.state.selection)?;
+        doc.node_at(pos).and_then(|n| n.attrs().block_html.clone())
+    }
+
+    /// Replaces the selected formatted block with a block imported from `html`, as one undo
+    /// step. False when no block is selected or the importer rejects the markup.
+    pub fn replace_selected_block(&mut self, html: &str) -> bool {
+        let Some(importer) = self.block_importer else { return false };
+        let doc = self.state.doc.clone();
+        let Some(pos) = crate::block::selected_block_pos(&doc, &self.state.selection) else { return false };
+        let (dom, body) = crate::html::dom::parse_body(html);
+        if !crate::block::dom_within_depth(&dom, body, crate::block::MAX_HTML_DEPTH) || !crate::block::dom_contains_table(&dom, body) {
+            return false;
+        }
+        let Some((canonical, text)) = importer(html) else { return false };
+        let node = crate::block::block_node(canonical, text);
+        let mut tr = self.tr();
+        tr.replace_with(pos, pos + 1, Fragment::from_node(node));
+        tr.set_selection(Selection::Node { pos });
+        tr.meta.close_history = true;
+        tr.meta.prevent_autolink = true;
         self.dispatch(tr);
         true
     }

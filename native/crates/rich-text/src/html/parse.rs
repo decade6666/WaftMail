@@ -547,6 +547,8 @@ pub struct ParseOptions {
     /// ProseMirror view's clipboard `ruleFromNode`: a `<br>` that is the last child of a
     /// block in a paste is skipped.
     pub clipboard_br_rule: bool,
+    /// Opt-in host importer for outer `<table>` elements (atomic formatted blocks).
+    pub block_import: Option<crate::block::BlockImport>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -584,6 +586,7 @@ struct ParseContext<'d> {
     nodes: Vec<NodeContext>,
     needs_block: bool,
     local_preserve_ws: bool,
+    block_rejected: bool,
 }
 
 impl<'d> ParseContext<'d> {
@@ -594,7 +597,7 @@ impl<'d> ParseContext<'d> {
         } else {
             NodeContext::new(Some(NodeType::Doc), Attrs::default(), Vec::new(), true, None, top_options)
         };
-        ParseContext { dom, options, is_open, open: 0, nodes: vec![top], needs_block: false, local_preserve_ws: false }
+        ParseContext { dom, options, is_open, open: 0, nodes: vec![top], needs_block: false, local_preserve_ws: false, block_rejected: false }
     }
 
     fn add_dom(&mut self, id: NodeId, marks: &[Mark]) {
@@ -690,6 +693,27 @@ impl<'d> ParseContext<'d> {
             self.local_preserve_ws = true;
         }
         let name = self.dom.node_name_lower(id);
+        if name == "table" && self.dom.is_html_element(id) {
+            if let Some(import) = self.options.block_import {
+                let html = crate::block::serialize_dom_element(self.dom, id);
+                match (import.importer)(&html) {
+                    Some((canonical, text)) => {
+                        let node = crate::block::block_node(canonical, text);
+                        let old_needs_block = self.needs_block;
+                        self.insert_node(node, marks, false);
+                        self.needs_block = old_needs_block;
+                        self.local_preserve_ws = outer_ws;
+                        return;
+                    }
+                    None if import.reject_on_failure => {
+                        self.block_rejected = true;
+                        self.local_preserve_ws = outer_ws;
+                        return;
+                    }
+                    None => {}
+                }
+            }
+        }
         if (name == "ul" || name == "ol") && match_after.is_none() {
             normalize_list(self.dom, id);
         }
@@ -1018,7 +1042,11 @@ pub fn parse_html(html: &str) -> Node {
 }
 
 pub fn parse_dom(dom: &mut Dom, root: NodeId) -> Node {
-    let mut cx = ParseContext::new(dom, ParseOptions::default(), false);
+    parse_document(dom, root, ParseOptions::default())
+}
+
+pub(crate) fn parse_document(dom: &mut Dom, root: NodeId, options: ParseOptions) -> Node {
+    let mut cx = ParseContext::new(dom, options, false);
     cx.add_all(root, &[]);
     match cx.finish() {
         Finished::Node(n) => n,
@@ -1026,12 +1054,23 @@ pub fn parse_dom(dom: &mut Dom, root: NodeId) -> Node {
     }
 }
 
-/// `DOMParser.parseSlice`.
-pub fn parse_slice(dom: &mut Dom, root: NodeId, options: ParseOptions) -> Slice {
+/// `DOMParser.parseSlice`, reporting markup the host importer rejected.
+pub fn parse_slice_checked(dom: &mut Dom, root: NodeId, options: ParseOptions) -> Result<Slice, crate::block::BlockRejected> {
+    if !crate::block::dom_within_depth(dom, root, crate::block::MAX_HTML_DEPTH) {
+        return Err(crate::block::BlockRejected);
+    }
     let mut cx = ParseContext::new(dom, options, true);
     cx.add_all(root, &[]);
-    match cx.finish() {
+    if cx.block_rejected {
+        return Err(crate::block::BlockRejected);
+    }
+    Ok(match cx.finish() {
         Finished::Fragment(f) => Slice::max_open(f, true),
         Finished::Node(n) => Slice::max_open(n.content().clone(), true),
-    }
+    })
+}
+
+/// `DOMParser.parseSlice`.
+pub fn parse_slice(dom: &mut Dom, root: NodeId, options: ParseOptions) -> Slice {
+    parse_slice_checked(dom, root, options).unwrap_or_else(|_| Slice::empty())
 }

@@ -12,7 +12,7 @@ use gpui::{
     CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
     FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, Image, ImageFormat, InspectorElementId, IntoElement, KeyDownEvent,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
-    ShapedLine, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
+    Rgba, ShapedLine, StrikethroughStyle, Style, Styled, Subscription, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
     WrappedLine, Window, WindowAppearance,
 };
 use waftmail_rich_text::view::parse_css_color;
@@ -20,11 +20,15 @@ use waftmail_rich_text::EditorTheme;
 
 use super::clipboard::{read_clipboard_snapshot, ClipboardSnapshot};
 use super::edit::{FormatState, SelectionState, SignatureEdit};
-use super::{Align, Block, ImageMime, ImageSource, Inline, Paragraph, SignatureDocument, TextStyle};
+use super::{
+    Align, Block, ImageMime, ImageSource, Inline, Paragraph, ParagraphProps, SignatureDocument, Table, TableCell, TextStyle,
+    VerticalAlign, Width,
+};
 
 const DEFAULT_FONT_SIZE: f32 = super::DEFAULT_FONT_PT * 96. / 72.;
 const DEFAULT_LINE_HEIGHT: f32 = DEFAULT_FONT_SIZE * 1.5;
 const LINE_HEIGHT_FACTOR: f32 = 1.5;
+const COMPACT_LINE_HEIGHT_FACTOR: f32 = 1.2;
 const CARET_WIDTH: f32 = 2.0;
 const BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const CELL_PADDING: f32 = 6.0;
@@ -129,6 +133,7 @@ enum LayoutItem {
     Text(TextBox),
     Image(ImageBox),
     Missing(MissingBox),
+    Background { bounds: Bounds<Pixels>, color: Hsla },
 }
 
 struct Marker {
@@ -203,6 +208,7 @@ impl SignatureLayout {
                         return Some(Bounds::new(point(m.origin.x + m.size.width, m.origin.y), size(px(0.), m.size.height)));
                     }
                 }
+                LayoutItem::Background { .. } => {}
             }
         }
         self.empty_lines.iter().find(|(start, _)| *start == offset)
@@ -229,6 +235,7 @@ impl SignatureLayout {
                 }
                 LayoutItem::Image(img) => (img.origin, img.size, image_hit(local.x, img.origin.x, img.size.width, img.global_offset)),
                 LayoutItem::Missing(m) => (m.origin, m.size, image_hit(local.x, m.origin.x, m.size.width, m.global_offset)),
+                LayoutItem::Background { .. } => continue,
             };
             let dx = (origin.x - local.x).max(local.x - origin.x - extent.width).max(px(0.));
             let dy = (origin.y - local.y).max(local.y - origin.y - extent.height).max(px(0.));
@@ -297,6 +304,130 @@ mod signature_layout_tests {
     }
 }
 
+
+fn paragraph_props(paragraph: &Paragraph) -> ParagraphProps {
+    paragraph
+        .inlines
+        .iter()
+        .find_map(|inline| match inline {
+            Inline::ParagraphProps(props) => Some(props.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn paragraph_base_height(props: &ParagraphProps, factor: f32) -> Pixels {
+    let size = props.font_size_pt.map(|pt| pt * 96.0 / 72.0).unwrap_or(DEFAULT_FONT_SIZE);
+    px(size * factor)
+}
+
+fn width_to_px(width: Width, available: Pixels) -> Pixels {
+    match width {
+        Width::Px(value) => px(value),
+        Width::Pt(value) => px(value * 96.0 / 72.0),
+        Width::Percent(value) => px(f32::from(available) * value / 100.0),
+    }
+}
+
+pub(super) fn resolved_table_width(width: Option<Width>, available: Pixels) -> Pixels {
+    let available = available.max(px(1.));
+    let requested = width.map(|value| width_to_px(value, available)).unwrap_or(available);
+    requested.min(available).max(px(1.))
+}
+
+/// Two-column contact tables often specify only the table width. Reserve enough space for
+/// each short label and its padding instead of giving half the line to e.g. “电话”.
+fn label_width(table: &Table) -> Option<f32> {
+    if !table.borderless || table.rows.len() < 2 {
+        return None;
+    }
+    let mut widest = 0.0_f32;
+    for row in &table.rows {
+        let [label, _] = row.as_slice() else { return None };
+        let [Block::Paragraph(p)] = label.blocks.as_slice() else { return None };
+        let pad = cell_padding_px(table, Some(label));
+        let mut width = f32::from(pad.left + pad.right) + 2.;
+        let mut count = 0;
+        for inline in &p.inlines {
+            match inline {
+                Inline::ParagraphProps(_) => continue,
+                Inline::Text { text, style } => {
+                    for ch in text.chars() {
+                        count += 1;
+                        if count > 10 { return None; }
+                        width += font_size_px(style) * if ch.is_ascii() { 0.7 } else { 1.05 };
+                    }
+                }
+                _ => return None,
+            }
+        }
+        widest = widest.max(width.ceil());
+    }
+    Some(widest)
+}
+
+pub(super) fn column_widths(table: &Table, cols: usize, table_width: Pixels, border: Pixels) -> Vec<Pixels> {
+    let total = (f32::from(table_width) - f32::from(border) * (cols as f32 + 1.)).max(1.0);
+    let mut fixed: Vec<Option<f32>> = vec![None; cols];
+    for row in &table.rows {
+        for (c, cell) in row.iter().enumerate() {
+            if c >= cols || fixed[c].is_some() {
+                continue;
+            }
+            if let Some(width) = cell.width {
+                let value = match width {
+                    Width::Px(v) => v,
+                    Width::Pt(v) => v * 96.0 / 72.0,
+                    Width::Percent(v) => total * v / 100.0,
+                };
+                fixed[c] = Some(value.clamp(1.0, total));
+            }
+        }
+    }
+    if cols == 2 && fixed.iter().all(Option::is_none) {
+        fixed[0] = label_width(table).map(|w| w.min(total * 0.4));
+    }
+    let used: f32 = fixed.iter().flatten().sum();
+    let unspecified = fixed.iter().filter(|slot| slot.is_none()).count();
+    let mut widths: Vec<f32> = fixed.iter().map(|slot| slot.unwrap_or(0.0)).collect();
+    if unspecified > 0 {
+        let share = (total - used).max(1.0) / unspecified as f32;
+        for (i, slot) in fixed.iter().enumerate() {
+            if slot.is_none() {
+                widths[i] = share;
+            }
+        }
+    }
+    let assigned = widths.iter().sum::<f32>();
+    if assigned > total {
+        let scale = total / assigned;
+        for width in &mut widths {
+            *width *= scale;
+        }
+    }
+    widths.into_iter().map(|w| px(w.max(1.0))).collect()
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PaddingPx {
+    pub(super) top: Pixels,
+    pub(super) right: Pixels,
+    pub(super) bottom: Pixels,
+    pub(super) left: Pixels,
+}
+
+pub(super) fn cell_padding_px(table: &Table, cell: Option<&TableCell>) -> PaddingPx {
+    if let Some(padding) = cell.and_then(|cell| cell.padding) {
+        let pt = |value: f32| px(value * 96.0 / 72.0);
+        return PaddingPx { top: pt(padding.top), right: pt(padding.right), bottom: pt(padding.bottom), left: pt(padding.left) };
+    }
+    let uniform = |value: f32| PaddingPx { top: px(value), right: px(value), bottom: px(value), left: px(value) };
+    if let Some(padding) = table.cell_padding {
+        return uniform(padding as f32);
+    }
+    uniform(if table.borderless { 0.0 } else { CELL_PADDING })
+}
+
 struct FlowBuilder<'a> {
     theme: EditorTheme,
     ranges: &'a [(usize, usize)],
@@ -319,6 +450,7 @@ impl<'a> FlowBuilder<'a> {
                 LayoutItem::Text(t) => t.origin += point(dx, dy),
                 LayoutItem::Image(img) => img.origin += point(dx, dy),
                 LayoutItem::Missing(m) => m.origin += point(dx, dy),
+                LayoutItem::Background { bounds, .. } => bounds.origin += point(dx, dy),
             }
         }
         for cell in &mut self.cells {
@@ -358,34 +490,48 @@ impl<'a> FlowBuilder<'a> {
         }
     }
 
-    fn layout_table(&mut self, table: &super::Table, x: Pixels, width: Pixels, unit_cursor: &mut usize, window: &mut Window) {
+    fn layout_table(&mut self, table: &Table, x: Pixels, width: Pixels, unit_cursor: &mut usize, window: &mut Window) {
         let cols = table.rows.iter().map(Vec::len).max().unwrap_or(0);
         if cols == 0 {
             return;
         }
-        let border = px(TABLE_BORDER);
-        let cols_f = cols as f32;
-        let cell_width = ((width - border * (cols_f + 1.)) / cols_f).max(px(20.));
+        let table_width = resolved_table_width(table.width, width);
+        let border = if table.borderless { px(0.) } else { px(TABLE_BORDER) };
+        let col_widths = column_widths(table, cols, table_width, border);
+        let mut col_x = Vec::with_capacity(cols);
+        let mut cursor = x + border;
+        for col_width in &col_widths {
+            col_x.push(cursor);
+            cursor += *col_width + border;
+        }
         for row in &table.rows {
             let row_top = self.y;
             let mut children = Vec::new();
             let mut max_h = px(0.);
             for c in 0..cols {
                 let mut child = FlowBuilder::new(self.theme, self.ranges, self.marked.clone());
-                let inner_width = (cell_width - px(CELL_PADDING * 2.)).max(px(1.));
-                if let Some(cell) = row.get(c) {
+                let cell = row.get(c);
+                let pad = cell_padding_px(table, cell);
+                let inner_width = (col_widths[c] - pad.left - pad.right).max(px(1.));
+                if let Some(cell) = cell {
                     child.layout_blocks(&cell.blocks, px(0.), inner_width, unit_cursor, window);
                 }
-                let h = child.y.max(px(DEFAULT_LINE_HEIGHT)) + px(CELL_PADDING * 2.);
-                max_h = max_h.max(h);
-                children.push((c, child));
+                let content_h = if table.borderless { child.y } else { child.y.max(px(DEFAULT_LINE_HEIGHT)) };
+                let box_h = content_h + pad.top + pad.bottom;
+                max_h = max_h.max(box_h);
+                children.push((c, child, pad, content_h));
             }
-            for (c, mut child) in children {
-                let cell_x = x + border + c as f32 * (cell_width + border);
-                self.cells.push(Bounds::new(point(cell_x, row_top), size(cell_width, max_h)));
-                let dx = cell_x + px(CELL_PADDING);
-                let dy = row_top + px(CELL_PADDING);
-                child.offset(dx, dy);
+            for (c, mut child, pad, content_h) in children {
+                let valign = row.get(c).and_then(|cell| cell.vertical_align).unwrap_or(VerticalAlign::Top);
+                let dy = match valign {
+                    VerticalAlign::Top => row_top + pad.top,
+                    VerticalAlign::Middle => row_top + (max_h - content_h) / 2.,
+                    VerticalAlign::Bottom => row_top + max_h - content_h - pad.bottom,
+                };
+                if !table.borderless {
+                    self.cells.push(Bounds::new(point(col_x[c], row_top), size(col_widths[c], max_h)));
+                }
+                child.offset(col_x[c] + pad.left, dy);
                 self.items.extend(child.items);
                 self.empty_lines.extend(child.empty_lines);
                 self.cells.extend(child.cells);
@@ -401,6 +547,9 @@ impl<'a> FlowBuilder<'a> {
             Align::Center => TextAlign::Center,
             Align::Right => TextAlign::Right,
         };
+        let props = paragraph_props(p);
+        let factor = if props.margin_zero { COMPACT_LINE_HEIGHT_FACTOR } else { LINE_HEIGHT_FACTOR };
+        let base_h = paragraph_base_height(&props, factor);
         let (unit_start, unit_len) = self.ranges.get(unit_index).copied().unwrap_or((0, 0));
         let marked_local = self.marked.as_ref().and_then(|m| {
             let start = m.start.max(unit_start);
@@ -414,13 +563,14 @@ impl<'a> FlowBuilder<'a> {
         let mut local_pos = 0usize;
         let mut has_content = false;
         let finish_line = |y: &mut Pixels, cursor_x: &mut Pixels, line_h: &mut Pixels| {
-            let h = (*line_h).max(px(DEFAULT_LINE_HEIGHT));
+            let h = if *line_h > px(0.) { *line_h } else { base_h };
             *y += h;
             *cursor_x = x0;
             *line_h = px(0.);
         };
         for inline in &p.inlines {
             match inline {
+                Inline::ParagraphProps(_) => {}
                 Inline::Text { text, style } => {
                     let mut first = true;
                     for part in text.split('\n') {
@@ -438,7 +588,10 @@ impl<'a> FlowBuilder<'a> {
                             let b = m.end.min(local_pos + part_len);
                             (a < b).then(|| a - local_pos..b - local_pos)
                         });
-                        let consumed = self.layout_text_segment(part, style, unit_start + local_pos, x0, width, &mut cursor_x, &mut line_h, align, seg_marked, window);
+                        let consumed = self.layout_text_segment(
+                            part, style, unit_start + local_pos, x0, width, &mut cursor_x, &mut line_h, align, seg_marked, factor,
+                            window,
+                        );
                         local_pos += part_len;
                         has_content |= consumed;
                     }
@@ -449,7 +602,7 @@ impl<'a> FlowBuilder<'a> {
                     has_content = true;
                 }
                 Inline::Image(image) => {
-                    self.layout_image(image, unit_start + local_pos, x0, width, &mut cursor_x, &mut line_h, window);
+                    self.layout_image(image, unit_start + local_pos, x0, width, &mut cursor_x, &mut line_h, base_h, window);
                     local_pos += IMAGE_ATOM.len_utf8();
                     has_content = true;
                 }
@@ -458,16 +611,22 @@ impl<'a> FlowBuilder<'a> {
         if align != TextAlign::Left {
             align_inline_rows(&mut self.items[first_item..], width, align);
         }
-        let empty = !has_content && p.inlines.is_empty();
+        let empty = !has_content && p.inlines.iter().all(|inline| matches!(inline, Inline::ParagraphProps(_)));
         if cursor_x > x0 || line_h > px(0.) {
-            let h = line_h.max(px(DEFAULT_LINE_HEIGHT));
+            let h = if line_h > px(0.) { line_h } else { base_h };
             self.y += h;
         } else if empty {
-            let h = px(DEFAULT_LINE_HEIGHT);
-            self.empty_lines.push((unit_start, Bounds::new(point(x0, start_y), size(width, h))));
-            self.y += h;
+            self.empty_lines.push((unit_start, Bounds::new(point(x0, start_y), size(width, base_h))));
+            self.y += base_h;
         } else if self.y == start_y {
-            self.y += px(DEFAULT_LINE_HEIGHT);
+            self.y += base_h;
+        }
+        if let Some(background) = props.background.as_deref().and_then(parse_css_color) {
+            let height = (self.y - start_y).max(px(1.));
+            self.items.push(LayoutItem::Background {
+                bounds: Bounds::new(point(x0, start_y), size(width, height)),
+                color: background,
+            });
         }
     }
 
@@ -482,10 +641,11 @@ impl<'a> FlowBuilder<'a> {
         line_h: &mut Pixels,
         align: TextAlign,
         marked: Option<Range<usize>>,
+        factor: f32,
         window: &mut Window,
     ) -> bool {
         let font_size = font_size_px(style);
-        let line_height = px((font_size * LINE_HEIGHT_FACTOR).max(DEFAULT_LINE_HEIGHT));
+        let line_height = px(font_size * factor);
         let runs = build_runs(text, style, &self.theme, marked);
         let Ok(lines) = window.text_system().shape_text_with_options(SharedString::from(text.to_string()), px(font_size), &runs, Some(width), None, WRAP_OPTIONS) else {
             return false;
@@ -495,7 +655,7 @@ impl<'a> FlowBuilder<'a> {
         let line_width = line.unwrapped_layout.width;
         if wrapped {
             if *cursor_x > x0 || *line_h > px(0.) {
-                let h = (*line_h).max(px(DEFAULT_LINE_HEIGHT));
+                let h = (*line_h).max(line_height);
                 self.y += h;
                 *cursor_x = x0;
                 *line_h = px(0.);
@@ -518,7 +678,7 @@ impl<'a> FlowBuilder<'a> {
             return true;
         }
         if *cursor_x > x0 && *cursor_x + line_width > x0 + width {
-            let h = (*line_h).max(px(DEFAULT_LINE_HEIGHT));
+            let h = (*line_h).max(line_height);
             self.y += h;
             *cursor_x = x0;
             *line_h = px(0.);
@@ -550,7 +710,17 @@ impl<'a> FlowBuilder<'a> {
         true
     }
 
-    fn layout_image(&mut self, image: &super::Image, global_offset: usize, x0: Pixels, width: Pixels, cursor_x: &mut Pixels, line_h: &mut Pixels, window: &mut Window) {
+    fn layout_image(
+        &mut self,
+        image: &super::Image,
+        global_offset: usize,
+        x0: Pixels,
+        width: Pixels,
+        cursor_x: &mut Pixels,
+        line_h: &mut Pixels,
+        base_h: Pixels,
+        window: &mut Window,
+    ) {
         let (intrinsic_w, intrinsic_h, source) = match &image.source {
             ImageSource::Data { mime, base64, .. } => {
                 let bytes = base64::engine::general_purpose::STANDARD.decode(base64).ok();
@@ -606,6 +776,7 @@ fn align_inline_rows(items: &mut [LayoutItem], width: Pixels, align: TextAlign) 
         LayoutItem::Text(t) => (t.origin.y, t.rows[0].line_width),
         LayoutItem::Image(img) => (img.origin.y, img.size.width),
         LayoutItem::Missing(m) => (m.origin.y, m.size.width),
+        LayoutItem::Background { bounds, .. } => (bounds.origin.y, px(0.)),
     };
     for row in items.chunk_by_mut(|a, b| geometry(a).0 == geometry(b).0) {
         if matches!(row.first(), Some(LayoutItem::Text(t)) if t.rows.len() > 1) { continue; }
@@ -621,6 +792,7 @@ fn align_inline_rows(items: &mut [LayoutItem], width: Pixels, align: TextAlign) 
                 }
                 LayoutItem::Image(img) => img.origin.x += shift,
                 LayoutItem::Missing(m) => m.origin.x += shift,
+                LayoutItem::Background { bounds, .. } => bounds.origin.x += shift,
             }
         }
     }
@@ -662,15 +834,28 @@ fn font_size_px(style: &TextStyle) -> f32 {
     style.font_size_pt.map(|pt| pt * 96.0 / 72.0).unwrap_or(DEFAULT_FONT_SIZE)
 }
 
+fn is_light_color(color: Hsla) -> bool {
+    let rgba = Rgba::from(color);
+    let channel = |c: f32| if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let luminance = 0.2126 * channel(rgba.r) + 0.7152 * channel(rgba.g) + 0.0722 * channel(rgba.b);
+    luminance > 0.5
+}
+
 fn text_run(len: usize, style: &TextStyle, theme: &EditorTheme, marked: bool) -> TextRun {
+    let background_raw = style.background.as_deref().and_then(parse_css_color);
+    let background = background_raw.map(|c| theme.shown(c));
+    // 浅色底（如 Office 分隔条/色块）在深色主题里保持深色字，避免把黑字映射成浅色后看不清。
+    let on_light = background_raw.is_some_and(is_light_color);
     let mut color = theme.ink;
     if style.link.is_some() {
         color = theme.accent_text;
     }
     if let Some(c) = style.color.as_deref().and_then(parse_css_color) {
-        color = theme.shown(c);
+        color = if on_light { c } else { theme.shown(c) };
+    } else if on_light {
+        let light = EditorTheme::light();
+        color = if style.link.is_some() { light.accent_text } else { light.ink };
     }
-    let background = style.background.as_deref().and_then(parse_css_color).map(|c| theme.shown(c));
     let underline = if style.underline || style.link.is_some() || marked {
         Some(UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false })
     } else {
@@ -1194,6 +1379,12 @@ impl SignatureEditor {
         result
     }
 
+    pub(crate) fn paste_html_source(&mut self, html: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let result = self.edit.paste_html_source(html);
+        self.record_result(&result);
+        self.after_edit(window, cx);
+    }
+
     pub(crate) fn paste_item(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
         let snapshot = snapshot_from_item(item);
         self.paste_snapshot(&snapshot, window, cx)
@@ -1210,6 +1401,19 @@ impl SignatureEditor {
             }
         }
         self.paste_snapshot(&snapshot, window, cx)
+    }
+
+    /// Ctrl+Shift+V：只取剪贴板纯文本按文字粘贴，不解析 HTML。
+    pub(crate) fn paste_clipboard_plain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(target_os = "windows")]
+        let snapshot = read_clipboard_snapshot();
+        #[cfg(not(target_os = "windows"))]
+        let snapshot = ClipboardSnapshot::default();
+        let text = snapshot.plain_text.or_else(|| cx.read_from_clipboard().and_then(|item| item.text()));
+        match text {
+            Some(text) => self.paste_plain(&text, window, cx),
+            None => false,
+        }
     }
 
     pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
@@ -1294,6 +1498,11 @@ impl SignatureEditor {
                 "x" => {
                     cx.stop_propagation();
                     self.cut_selection(window, cx);
+                    return;
+                }
+                "v" if m.shift => {
+                    cx.stop_propagation();
+                    self.paste_clipboard_plain(window, cx);
                     return;
                 }
                 "v" => {
@@ -1718,8 +1927,14 @@ fn paint_selection(layout: &SignatureLayout, origin: Point<Pixels>, from: usize,
 
 fn paint_text_backgrounds(layout: &SignatureLayout, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
     for item in &layout.items {
-        if let LayoutItem::Text(t) = item {
-            let _ = t.line.paint_background(origin + t.origin, t.line_height, t.align, None, window, cx);
+        match item {
+            LayoutItem::Text(t) => {
+                let _ = t.line.paint_background(origin + t.origin, t.line_height, t.align, None, window, cx);
+            }
+            LayoutItem::Background { bounds, color } => {
+                window.paint_quad(fill(Bounds::new(origin + bounds.origin, bounds.size), *color));
+            }
+            _ => {}
         }
     }
 }
@@ -1746,6 +1961,7 @@ fn paint_items(layout: &SignatureLayout, origin: Point<Pixels>, theme: &EditorTh
                     y += m.line_height;
                 }
             }
+            LayoutItem::Background { .. } => {}
         }
     }
 }
@@ -1766,6 +1982,37 @@ fn paint_missing_frame(bounds: Bounds<Pixels>, theme: &EditorTheme, _alt: &str, 
     let _ = cx;
     window.paint_quad(fill(bounds, theme.selection_inactive));
     paint_table_cells(&[Bounds::new(bounds.origin, bounds.size)], point(px(0.), px(0.)), theme.border_strong, window);
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Standalone block layout (compose window)
+
+/// 写信正文的整块排版：按宽度布局一段规范签名 HTML，返回高度与按给定原点绘制的闭包。
+/// 函数签名与设计中的 `BlockPainter` 一致；解析失败或空内容返回 0 高度。
+pub(crate) fn layout_html_block(
+    html: &str,
+    width: Pixels,
+    theme: EditorTheme,
+    window: &mut Window,
+) -> (Pixels, Box<dyn Fn(Point<Pixels>, &mut Window, &mut App)>) {
+    let doc = match SignatureDocument::from_html(html) {
+        Ok(doc) if !doc.blocks.is_empty() => doc,
+        _ => return (px(0.), Box::new(|_: Point<Pixels>, _: &mut Window, _: &mut App| {})),
+    };
+    let edit = SignatureEdit::new(doc);
+    let layout = Rc::new(SignatureLayout::build(&edit, width, theme, None, None, window));
+    let height = layout.height;
+    let paint_layout = layout.clone();
+    let paint = move |origin: Point<Pixels>, window: &mut Window, cx: &mut App| {
+        paint_table_cells(&paint_layout.cells, origin, theme.border_strong, window);
+        paint_text_backgrounds(&paint_layout, origin, window, cx);
+        paint_items(&paint_layout, origin, &theme, window, cx);
+        for marker in &paint_layout.markers {
+            let _ = marker.line.paint(origin + marker.at, marker.line_height, TextAlign::Left, None, window, cx);
+        }
+    };
+    (height, Box::new(paint))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -156,11 +156,15 @@ pub struct Attrs {
     pub start: f64,
     /// orderedList: `type`
     pub list_type: Option<String>,
+    /// formattedBlock: canonical safe HTML from the host importer
+    pub block_html: Option<String>,
+    /// formattedBlock: plain text (table cells included)
+    pub block_text: Option<String>,
 }
 
 impl Default for Attrs {
     fn default() -> Self {
-        Attrs { text_align: None, level: 0, language: None, start: 1.0, list_type: None }
+        Attrs { text_align: None, level: 0, language: None, start: 1.0, list_type: None, block_html: None, block_text: None }
     }
 }
 
@@ -189,6 +193,10 @@ impl Attrs {
             NodeType::OrderedList => {
                 a.start = self.start;
                 a.list_type = self.list_type.clone();
+            }
+            NodeType::FormattedBlock => {
+                a.block_html = self.block_html.clone();
+                a.block_text = self.block_text.clone();
             }
             _ => {}
         }
@@ -684,6 +692,8 @@ impl Fragment {
                     let s = from.max(pos) - pos;
                     let e = (to - pos).min(t.len());
                     t[s..e].to_string()
+                } else if node.node_type() == NodeType::FormattedBlock {
+                    node.attrs().block_text.clone().unwrap_or_default()
                 } else if !node.is_leaf() {
                     String::new()
                 } else if let Some(lt) = leaf_text {

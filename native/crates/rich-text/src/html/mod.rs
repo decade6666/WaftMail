@@ -5,5 +5,5 @@ pub mod dom;
 pub mod parse;
 pub mod serialize;
 
-pub use parse::{parse_html, parse_slice, ParseOptions, PreserveWs};
+pub use parse::{parse_html, parse_slice, parse_slice_checked, ParseOptions, PreserveWs};
 pub use serialize::{fragment_to_html, to_html, to_text};

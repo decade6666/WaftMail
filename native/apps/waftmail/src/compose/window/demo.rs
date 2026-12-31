@@ -73,6 +73,13 @@ impl ComposeWindow {
             "explorer-files" => self.watch_explorer_files(window, cx),
             #[cfg(all(target_os = "windows", feature = "e2e-drivers"))]
             "ime-keys" => self.check_ime_keys(window, cx),
+            #[cfg(feature = "e2e-drivers")]
+            "html-table" => {
+                self.editor.update(cx, |e, cx| {
+                    e.paste_html_source(crate::signature::OFFICE_DEMO, window, cx);
+                    e.focus(window, cx);
+                });
+            }
             "quote" => self.quote_expanded = true,
             "cc" => {
                 self.show_field(1, window, cx);

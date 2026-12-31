@@ -458,8 +458,13 @@ impl SignatureEdit {
         };
         if let (Some(sb), Some(eb)) = (start_block, end_block) {
             if sb < eb && (sb..=eb).all(|i| matches!(self.doc.blocks.get(i), Some(Block::Paragraph(_)))) {
-                let end_inlines = match self.doc.blocks.get(eb) {
-                    Some(Block::Paragraph(p)) => p.inlines.clone(),
+                let end_inlines: Vec<Inline> = match self.doc.blocks.get(eb) {
+                    Some(Block::Paragraph(p)) => p
+                        .inlines
+                        .iter()
+                        .filter(|inline| !matches!(inline, Inline::ParagraphProps(_)))
+                        .cloned()
+                        .collect(),
                     _ => Vec::new(),
                 };
                 if let Some(Block::Paragraph(p)) = self.doc.blocks.get_mut(sb) {
@@ -853,10 +858,11 @@ impl SignatureEdit {
             rows: (0..rows)
                 .map(|_| {
                     (0..cols)
-                        .map(|_| TableCell { blocks: vec![Block::Paragraph(Paragraph::default())] })
+                        .map(|_| TableCell { blocks: vec![Block::Paragraph(Paragraph::default())], ..Default::default() })
                         .collect()
                 })
                 .collect(),
+            ..Default::default()
         };
         self.doc.blocks.insert(insert_at.min(self.doc.blocks.len()), Block::Table(table));
         let path = vec![Step::Block(insert_at), Step::TableCell(0, 0), Step::Block(0)];
@@ -868,13 +874,31 @@ impl SignatureEdit {
         Ok(())
     }
 
+    /// 移除光标所在的最内层表格；嵌套在单元格里的内层表格只删自己，保留外层和其余内容。
     pub(crate) fn remove_table(&mut self) -> bool {
-        let Some(top) = self.top_block_at_selection() else { return false };
-        if !matches!(self.doc.blocks.get(top), Some(Block::Table(_))) {
+        let units = self.units();
+        let Some(unit) = units.get(locate(&units, self.selection.from()).0) else { return false };
+        let path = unit.path.clone();
+        let target = match path.iter().rposition(|step| matches!(step, Step::TableCell(_, _))) {
+            Some(cell_index) if cell_index > 0 => match path[cell_index - 1] {
+                Step::Block(index) => Some((path[..cell_index - 1].to_vec(), index)),
+                _ => None,
+            },
+            Some(_) => None,
+            None => match path.first() {
+                Some(Step::Block(index)) if matches!(self.doc.blocks.get(*index), Some(Block::Table(_))) => {
+                    Some((Vec::new(), *index))
+                }
+                _ => None,
+            },
+        };
+        let Some((container_path, index)) = target else { return false };
+        let snapshot = self.snapshot();
+        let Some(container) = container_mut(&mut self.doc.blocks, &container_path) else { return false };
+        if !matches!(container.get(index), Some(Block::Table(_))) {
             return false;
         }
-        let snapshot = self.snapshot();
-        self.doc.blocks.remove(top);
+        container.remove(index);
         let flat = self.flat_text();
         let clamp = |offset: usize| floor_char_boundary(&flat, offset.min(flat.len()));
         self.selection = SelectionState::new(clamp(self.selection.anchor), clamp(self.selection.head));
@@ -1164,10 +1188,20 @@ impl SignatureEdit {
 
     pub(crate) fn paste_snapshot(&mut self, snapshot: &ClipboardSnapshot) -> Result<bool, String> {
         let Some(doc) = super::clipboard::resolve_paste(snapshot)? else { return Ok(false) };
+        self.paste_checked(&doc)
+    }
+
+    pub(crate) fn paste_html_source(&mut self, html: &str) -> Result<bool, String> {
+        let html = waftmail_rich_text::cf_html::normalize_table_fragment(html.trim_start_matches('\u{feff}').to_owned());
+        let doc = SignatureDocument::from_html(&html)?;
+        self.paste_checked(&doc)
+    }
+
+    fn paste_checked(&mut self, doc: &SignatureDocument) -> Result<bool, String> {
         if doc.blocks.is_empty() {
             return Ok(false);
         }
-        if !self.paste_document(&doc) {
+        if !self.paste_document(doc) {
             return Err("粘贴后签名超出大小、层级或图片数量限制".into());
         }
         Ok(true)
@@ -1359,6 +1393,7 @@ fn inline_flat_len(inline: &Inline) -> usize {
         Inline::Text { text, .. } => text.len(),
         Inline::Break => 1,
         Inline::Image(_) => IMAGE_ATOM.len_utf8(),
+        Inline::ParagraphProps(_) => 0,
     }
 }
 
@@ -1369,6 +1404,7 @@ fn paragraph_flat(p: &Paragraph) -> String {
             Inline::Text { text, .. } => out.push_str(text),
             Inline::Break => out.push('\n'),
             Inline::Image(_) => out.push(IMAGE_ATOM),
+            Inline::ParagraphProps(_) => {}
         }
     }
     out
@@ -1389,6 +1425,11 @@ fn merge_inlines(inlines: Vec<Inline>) -> Vec<Inline> {
                     }
                 }
                 out.push(Inline::Text { text, style });
+            }
+            Inline::ParagraphProps(props) => {
+                if !out.iter().any(|inline| matches!(inline, Inline::ParagraphProps(_))) {
+                    out.push(Inline::ParagraphProps(props));
+                }
             }
             other => out.push(other),
         }

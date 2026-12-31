@@ -1,113 +1,11 @@
-//! Windows 签名专用剪贴板：安全读取 CF_HTML（按字节校验偏移）、PNG 与 DIB，
-//! 并把一次剪贴板快照解析为已净化的签名文档。普通正文粘贴不经过这里。
+//! Windows 签名专用剪贴板：读取 CF_HTML、PNG 与 DIB，并把一次剪贴板快照解析为已净化的签名文档。
+//! CF_HTML 解析与原始剪贴板读取复用 rich-text 的共享实现；普通正文粘贴不经过这里。
 
 use base64::Engine as _;
 
+pub(crate) use waftmail_rich_text::cf_html::{parse_cf_html, read_clipboard_snapshot, ClipboardSnapshot};
+
 use super::{Align, Block, Image, ImageMime, ImageSource, Inline, Paragraph, SignatureDocument, MAX_IMAGES, MAX_TOTAL_IMAGE_BYTES};
-
-/// 一次剪贴板读取的快照；测试只构造合成数据，不读取真实剪贴板。
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ClipboardSnapshot {
-    /// `HTML Format` 的原始字节（Windows CF_HTML）。
-    pub(crate) cf_html: Option<Vec<u8>>,
-    /// `CF_UNICODETEXT` 的纯文本。
-    pub(crate) plain_text: Option<String>,
-    /// `PNG` 注册格式的原始 PNG 字节。
-    pub(crate) png: Option<Vec<u8>>,
-    /// `CF_DIB`（无文件头的设备无关位图）或带 `BM` 头的 DIB。
-    pub(crate) dib: Option<Vec<u8>>,
-}
-
-/// 读取当前 Windows 剪贴板；其他平台返回空快照。
-pub(crate) fn read_clipboard_snapshot() -> ClipboardSnapshot {
-    #[cfg(target_os = "windows")]
-    {
-        windows_clipboard::read_snapshot()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        ClipboardSnapshot::default()
-    }
-}
-
-/// 解析 CF_HTML 字节：头里的偏移都是字节偏移，片段必须落在有效范围与 UTF-8 字符边界上。
-pub(crate) fn parse_cf_html(bytes: &[u8]) -> Result<String, String> {
-    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 {
-        return Err("剪贴板 HTML 数据无效".into());
-    }
-    let header = parse_cf_header(bytes)?;
-    if header.start_html > header.end_html
-        || header.start_fragment > header.end_fragment
-        || header.end_html > bytes.len()
-        || header.start_fragment < header.start_html
-        || header.end_fragment > header.end_html
-    {
-        return Err("剪贴板 HTML 偏移无效".into());
-    }
-    let fragment = &bytes[header.start_fragment..header.end_fragment];
-    decode_html_fragment(fragment)
-}
-
-struct CfHeader {
-    start_html: usize,
-    end_html: usize,
-    start_fragment: usize,
-    end_fragment: usize,
-}
-
-fn parse_cf_header(bytes: &[u8]) -> Result<CfHeader, String> {
-    let mut fields: [Option<usize>; 4] = [None; 4];
-    let mut pos = 0usize;
-    while pos < bytes.len() && pos < 4096 {
-        let line_end = bytes[pos..].iter().position(|&b| b == b'\n').map(|i| pos + i).unwrap_or(bytes.len());
-        let mut line = &bytes[pos..line_end];
-        if line.ends_with(b"\r") {
-            line = &line[..line.len() - 1];
-        }
-        pos = line_end.saturating_add(1);
-        if line.is_empty() || line[0] == b'<' {
-            break;
-        }
-        let Some(colon) = line.iter().position(|&b| b == b':') else { break };
-        let key = std::str::from_utf8(&line[..colon]).map_err(|_| "剪贴板 HTML 头无效")?;
-        let value = std::str::from_utf8(&line[colon + 1..]).map_err(|_| "剪贴板 HTML 头无效")?;
-        let slot = match key.to_ascii_lowercase().as_str() {
-            "starthtml" => 0,
-            "endhtml" => 1,
-            "startfragment" => 2,
-            "endfragment" => 3,
-            _ => continue,
-        };
-        let trimmed = value.trim();
-        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("剪贴板 HTML 偏移无效".into());
-        }
-        let parsed = trimmed.parse::<usize>().map_err(|_| "剪贴板 HTML 偏移无效")?;
-        fields[slot] = Some(parsed);
-    }
-    let [start_html, end_html, start_fragment, end_fragment] = fields;
-    Ok(CfHeader {
-        start_html: start_html.ok_or("剪贴板 HTML 缺少 StartHTML")?,
-        end_html: end_html.ok_or("剪贴板 HTML 缺少 EndHTML")?,
-        start_fragment: start_fragment.ok_or("剪贴板 HTML 缺少 StartFragment")?,
-        end_fragment: end_fragment.ok_or("剪贴板 HTML 缺少 EndFragment")?,
-    })
-}
-
-fn decode_html_fragment(fragment: &[u8]) -> Result<String, String> {
-    if fragment.starts_with(&[0xef, 0xbb, 0xbf]) {
-        return String::from_utf8(fragment[3..].to_vec()).map_err(|_| "剪贴板 HTML 不是有效的 UTF-8".into());
-    }
-    if fragment.starts_with(&[0xff, 0xfe]) {
-        let body = &fragment[2..];
-        if body.len() % 2 != 0 {
-            return Err("剪贴板 HTML 编码无效".into());
-        }
-        let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        return String::from_utf16(&units).map_err(|_| "剪贴板 HTML 编码无效".into());
-    }
-    std::str::from_utf8(fragment).map(str::to_string).map_err(|_| "剪贴板 HTML 不是有效的 UTF-8".into())
-}
 
 /// 把一次剪贴板快照解析为签名文档：
 /// 1. 合法 CF_HTML 片段按 HTML 净化导入（损坏的 CF_HTML 退回纯文本）；
@@ -418,94 +316,62 @@ fn read_u16(data: &[u8], at: usize) -> Result<u16, String> {
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-#[cfg(target_os = "windows")]
-mod windows_clipboard {
-    use std::ffi::c_void;
+#[cfg(test)]
+mod shared_parser_tests {
+    use super::{parse_cf_html, resolve_paste, ClipboardSnapshot};
 
-    use super::ClipboardSnapshot;
-
-    type Handle = *mut c_void;
-    type Bool = i32;
-    const CF_UNICODETEXT: u32 = 13;
-    const CF_DIB: u32 = 8;
-    const CF_DIBV5: u32 = 17;
-    const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_HTML_BYTES: usize = 16 * 1024 * 1024;
-    const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn OpenClipboard(owner: *mut c_void) -> Bool;
-        fn CloseClipboard() -> Bool;
-        fn GetClipboardData(format: u32) -> Handle;
-        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    fn standard(fragment: &str) -> Vec<u8> {
+        let prefix = "<html><body><!--StartFragment-->";
+        let suffix = "<!--EndFragment--></body></html>";
+        let header_len = "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n".len();
+        let start_fragment = header_len + prefix.len();
+        let end_fragment = start_fragment + fragment.len();
+        let end_html = end_fragment + suffix.len();
+        let mut out = format!(
+            "Version:0.9\r\nStartHTML:{header_len:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+        )
+        .into_bytes();
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(fragment.as_bytes());
+        out.extend_from_slice(suffix.as_bytes());
+        out
     }
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GlobalLock(mem: Handle) -> *mut c_void;
-        fn GlobalUnlock(mem: Handle) -> Bool;
-        fn GlobalSize(mem: Handle) -> usize;
+    fn minus_one_context(fragment: &str) -> Vec<u8> {
+        let prefix = "<html><body><!--StartFragment-->";
+        let suffix = "<!--EndFragment--></body></html>";
+        let header_len = "Version:0.9\r\nStartHTML:-1\r\nEndHTML:-1\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n".len();
+        let start_fragment = header_len + prefix.len();
+        let end_fragment = start_fragment + fragment.len();
+        let mut out = format!(
+            "Version:0.9\r\nStartHTML:-1\r\nEndHTML:-1\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+        )
+        .into_bytes();
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(fragment.as_bytes());
+        out.extend_from_slice(suffix.as_bytes());
+        out
     }
 
-    fn wide(name: &str) -> Vec<u16> {
-        name.encode_utf16().chain(std::iter::once(0)).collect()
+    #[test]
+    fn signature_paste_wraps_table_row_fragment_and_keeps_both_cells() {
+        let fragment = "<tr><td><strong>甲</strong></td><td>乙</td></tr>";
+        let snap = ClipboardSnapshot { cf_html: Some(standard(fragment)), ..Default::default() };
+        let doc = resolve_paste(&snap).unwrap().unwrap();
+        assert_eq!(doc.text(), "甲\t乙");
+        let html = doc.html();
+        assert!(html.contains("<table><tbody><tr>"), "{html}");
+        assert!(html.contains("<td><p><strong>甲</strong></p></td>"), "{html}");
+        assert!(html.contains("<td><p>乙</p></td>"), "{html}");
     }
 
-    fn register(name: &str) -> u32 {
-        let w = wide(name);
-        unsafe { RegisterClipboardFormatW(w.as_ptr()) }
-    }
-
-    unsafe fn read_format(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
-        if format == 0 {
-            return None;
-        }
-        let handle = GetClipboardData(format);
-        if handle.is_null() {
-            return None;
-        }
-        let size = GlobalSize(handle);
-        if size == 0 || size > max_bytes {
-            return None;
-        }
-        let ptr = GlobalLock(handle) as *const u8;
-        if ptr.is_null() {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
-        GlobalUnlock(handle);
-        Some(bytes)
-    }
-
-    fn decode_utf16(bytes: &[u8]) -> Option<String> {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-        Some(String::from_utf16_lossy(&units[..end]))
-    }
-
-    pub(super) fn read_snapshot() -> ClipboardSnapshot {
-        let mut snapshot = ClipboardSnapshot::default();
-        let mut opened = false;
-        for _ in 0..5 {
-            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        if !opened {
-            return snapshot;
-        }
-        let html_format = register("HTML Format");
-        let png_format = register("PNG");
-        unsafe {
-            snapshot.cf_html = read_format(html_format, MAX_HTML_BYTES);
-            snapshot.plain_text = read_format(CF_UNICODETEXT, MAX_TEXT_BYTES).and_then(|b| decode_utf16(&b));
-            snapshot.png = read_format(png_format, MAX_IMAGE_BYTES);
-            snapshot.dib = read_format(CF_DIB, MAX_IMAGE_BYTES).or_else(|| read_format(CF_DIBV5, MAX_IMAGE_BYTES));
-            CloseClipboard();
-        }
-        snapshot
+    #[test]
+    fn signature_paste_accepts_minus_one_context_offsets() {
+        let fragment = "<p>安全</p>";
+        let bytes = minus_one_context(fragment);
+        assert_eq!(parse_cf_html(&bytes).unwrap(), fragment);
+        let snap = ClipboardSnapshot { cf_html: Some(bytes), ..Default::default() };
+        let doc = resolve_paste(&snap).unwrap().unwrap();
+        assert_eq!(doc.html(), "<p>安全</p>");
     }
 }
